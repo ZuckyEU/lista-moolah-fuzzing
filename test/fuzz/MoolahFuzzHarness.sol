@@ -6,7 +6,7 @@ import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.s
 
 import {Moolah} from "../../src/moolah/Moolah.sol";
 import {IMoolah, MarketParams, Market, Id} from "../../src/moolah/interfaces/IMoolah.sol";
-import {IOracle} from "../../src/moolah/interfaces/IOracle.sol";
+import {IOracle, TokenConfig} from "../../src/moolah/interfaces/IOracle.sol";
 import {IIrm} from "../../src/moolah/interfaces/IIrm.sol";
 import {SharesMathLib} from "../../src/moolah/libraries/SharesMathLib.sol";
 import {MarketParamsLib} from "../../src/moolah/libraries/MarketParamsLib.sol";
@@ -21,6 +21,7 @@ contract MockOracle is IOracle {
     mapping(address => uint256) public prices;
     function setPrice(address asset, uint256 price) external { prices[asset] = price; }
     function peek(address asset) external view returns (uint256) { return prices[asset]; }
+    function getTokenConfig(address) external pure returns (TokenConfig memory cfg) { return cfg; }
 }
 
 contract MockIrm is IIrm {
@@ -157,17 +158,17 @@ contract MoolahFuzzHarness is IMoolahFlashLoanCallback {
     // --- Properties ---
 
     function property_solvency() public view returns (bool) {
-        Market memory m = moolah.market(marketId);
+        (uint128 totalSupplyAssets,,uint128 totalBorrowAssets,,,) = moolah.market(marketId);
         uint256 bal = loan.balanceOf(address(moolah));
         // totalSupplyAssets - totalBorrowAssets should be <= balance (allowing rounding)
-        if (m.totalSupplyAssets >= m.totalBorrowAssets) {
-            return bal + 1 >= uint256(m.totalSupplyAssets) - uint256(m.totalBorrowAssets);
+        if (totalSupplyAssets >= totalBorrowAssets) {
+            return bal + 1 >= uint256(totalSupplyAssets) - uint256(totalBorrowAssets);
         }
         return false; // borrow assets should never exceed supply assets
     }
 
     function property_borrow_not_exceed_supply() public view returns (bool) {
-        Market memory m = moolah.market(marketId);
-        return m.totalBorrowAssets <= m.totalSupplyAssets;
+        (uint128 totalSupplyAssets,,uint128 totalBorrowAssets,,,) = moolah.market(marketId);
+        return totalBorrowAssets <= totalSupplyAssets;
     }
 }
