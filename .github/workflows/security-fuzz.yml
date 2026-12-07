@@ -1,0 +1,218 @@
+name: Lista Moolah security fuzz
+
+on:
+  workflow_dispatch:
+    inputs:
+      fuzz_seconds:
+        description: 'Fuzz timeout per Medusa/Echidna job (seconds) - smoke=300, full=7200'
+        required: false
+        default: '300'
+      mode:
+        description: 'smoke or full (informational)'
+        required: false
+        default: 'smoke'
+
+permissions:
+  contents: read
+
+jobs:
+  medusa-moolah:
+    name: Medusa Moolah
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: harness }
+      - name: Checkout lista-dao/moolah
+        run: |
+          set -e
+          git clone --recurse-submodules --depth 1 https://github.com/lista-dao/moolah.git moolah
+          cd moolah && echo "moolah=$(git rev-parse HEAD)" && git submodule status --recursive | head -n 20
+      - name: Install Foundry
+        uses: foundry-rs/foundry-toolchain@v1
+        with: { version: stable }
+      - name: Install Medusa + crytic-compile
+        run: |
+          set -e
+          mkdir -p "$HOME/.local/bin"
+          curl -L "https://github.com/crytic/medusa/releases/download/v1.5.1/medusa-linux-x64.tar.gz" -o /tmp/medusa.tar.gz
+          tar -xzf /tmp/medusa.tar.gz -C /tmp
+          MEDUSA_BIN="$(find /tmp -type f -name medusa | head -n 1)"
+          chmod +x "$MEDUSA_BIN" && mv "$MEDUSA_BIN" "$HOME/.local/bin/medusa"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          python3 -m venv "$HOME/.medusa-venv"
+          "$HOME/.medusa-venv/bin/pip" install --upgrade pip
+          "$HOME/.medusa-venv/bin/pip" install "crytic-compile==0.4.2"
+          echo "$HOME/.medusa-venv/bin" >> "$GITHUB_PATH"
+      - name: Overlay harness
+        run: |
+          set -e
+          mkdir -p moolah/test/fuzz
+          cp -r harness/test/fuzz/* moolah/test/fuzz/
+      - name: Build target
+        working-directory: moolah
+        run: |
+          set -e
+          forge --version
+          forge build --skip script
+      - name: Run Medusa (output redacted to artifact)
+        working-directory: moolah
+        env:
+          FUZZ_SECONDS: ${{ github.event.inputs.fuzz_seconds || '300' }}
+        run: |
+          set +e
+          cat > medusa-moolah.json <<'JSON'
+          {"fuzzing":{"workers":1,"workerResetLimit":50,"timeout":300,"testLimit":0,"shrinkLimit":5000,"callSequenceLength":100,"corpusDirectory":"medusa-corpus-moolah","coverageEnabled":true,"targetContracts":["MoolahFuzzHarness"],"constructorArgs":{},"deployerAddress":"0x30000","senderAddresses":["0x10000","0x20000","0x30000","0x40000"],"blockNumberDelayMax":60480,"blockTimestampDelayMax":604800,"transactionGasLimit":12500000,"testing":{"stopOnFailedTest":false,"stopOnFailedContractMatching":false,"testAllContracts":false,"traceAll":false,"assertionTesting":{"enabled":true,"testViewMethods":true,"panicCodeConfig":{"failOnCompilerInsertedPanic":false,"failOnAssertion":true,"failOnArithmeticUnderflow":true,"failOnDivideByZero":true,"failOnEnumTypeConversionOutOfBounds":true,"failOnIncorrectStorageAccess":true,"failOnPopEmptyArray":true,"failOnOutOfBoundsArrayAccess":true,"failOnAllocateTooMuchMemory":true,"failOnCallUninitializedVariable":true}},"propertyTesting":{"enabled":true,"testPrefixes":["property_"]},"optimizationTesting":{"enabled":false,"testPrefixes":["optimize_"]}}},"compilation":{"platform":"crytic-compile","platformConfig":{"target":".","solcVersion":"","exportDirectory":"","args":["--compile-force-framework","foundry","--foundry-compile-all","--foundry-out-directory","out"]}},"logging":{"level":"info","logDirectory":""}}
+          JSON
+          medusa fuzz --config medusa-moolah.json --timeout "$FUZZ_SECONDS" --no-color > medusa-moolah.full.log 2>&1
+          status=$?
+          echo "status=$status" > medusa-moolah.status
+          log=medusa-moolah.full.log
+          bad=0
+          for pat in 'AesonException' 'not found in PATH' 'Error in $' 'command not found' 'ModuleNotFoundError' 'invalid address' 'No such file or directory'; do
+            if grep -Fq -- "$pat" "$log"; then echo "INVALID_MARKER=$pat"; bad=1; fi
+          done
+          if ! grep -Eq "Medusa .*test\\(s\\) passed" "$log"; then echo "MISSING_SUMMARY=medusa_passed"; bad=1; fi
+          echo "MEDUSA_STATUS=$status"
+          if [ $bad -eq 0 ]; then echo "RESULT=PASS"; echo "JOB_VALID=yes"; else echo "RESULT=INVALID_OR_FAIL"; echo "JOB_VALID=no"; exit 1; fi
+      - name: Upload artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: medusa-moolah
+          path: |
+            moolah/medusa-moolah.full.log
+            moolah/medusa-moolah.status
+            moolah/medusa-corpus-moolah/**
+            moolah/medusa-moolah.json
+            moolah/test/fuzz/**
+          retention-days: 14
+
+  echidna-moolah:
+    name: Echidna Moolah
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: harness }
+      - name: Checkout lista-dao/moolah
+        run: |
+          set -e
+          git clone --recurse-submodules --depth 1 https://github.com/lista-dao/moolah.git moolah
+      - name: Install Foundry
+        uses: foundry-rs/foundry-toolchain@v1
+        with: { version: stable }
+      - name: Install Echidna + crytic-compile
+        run: |
+          set -e
+          mkdir -p "$HOME/.local/bin"
+          curl -L "https://github.com/crytic/echidna/releases/download/v2.2.7/echidna-2.2.7-x86_64-linux.tar.gz" -o /tmp/echidna.tar.gz
+          tar -xzf /tmp/echidna.tar.gz -C "$HOME/.local/bin"
+          chmod +x "$HOME/.local/bin/echidna"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          python3 -m venv "$HOME/.echidna-venv"
+          "$HOME/.echidna-venv/bin/pip" install --upgrade pip
+          "$HOME/.echidna-venv/bin/pip" install "crytic-compile==0.3.10"
+          echo "$HOME/.echidna-venv/bin" >> "$GITHUB_PATH"
+      - name: Overlay harness
+        run: |
+          set -e
+          mkdir -p moolah/test/fuzz
+          cp -r harness/test/fuzz/* moolah/test/fuzz/
+          cat > moolah/echidna-moolah.yaml <<'YAML'
+          testMode: assertion
+          prefix: "property_"
+          testLimit: 1000000000
+          seqLen: 100
+          shrinkLimit: 5000
+          coverage: true
+          corpusDir: "echidna-corpus-moolah"
+          cryticArgs: ["--compile-force-framework","foundry","--foundry-compile-all","--foundry-out-directory","out","--ignore-compile"]
+          deployer: "0x30000"
+          sender: ["0x10000","0x20000","0x30000","0x40000"]
+          YAML
+      - name: Build target
+        working-directory: moolah
+        run: |
+          set -e
+          forge build --skip script
+      - name: Run Echidna (output redacted to artifact)
+        working-directory: moolah
+        env:
+          FUZZ_SECONDS: ${{ github.event.inputs.fuzz_seconds || '300' }}
+        run: |
+          set +e
+          echidna . --contract MoolahFuzzHarness --config echidna-moolah.yaml --format text --test-limit 1000000000 --timeout "$FUZZ_SECONDS" > echidna-moolah.full.log 2>&1
+          status=$?
+          echo "status=$status" > echidna-moolah.status
+          log=echidna-moolah.full.log
+          bad=0
+          for pat in 'AesonException' 'not found in PATH' 'Error in $' 'command not found' 'ModuleNotFoundError' 'invalid address' "won't happen during concrete exec" 'No tests found'; do
+            if grep -Fq -- "$pat" "$log"; then echo "INVALID_MARKER=$pat"; bad=1; fi
+          done
+          if ! grep -Eq "[0-9]+/( *[0-9]+)? tests? passed|passing" "$log"; then echo "MISSING_SUMMARY=echidna_summary"; bad=1; fi
+          echo "ECHIDNA_STATUS=$status"
+          if [ $bad -eq 0 ]; then echo "RESULT=PASS_OR_FAIL_WITH_SUMMARY"; echo "JOB_VALID=yes"; else echo "RESULT=INVALID"; echo "JOB_VALID=no"; exit 1; fi
+      - name: Upload artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: echidna-moolah
+          path: |
+            moolah/echidna-moolah.full.log
+            moolah/echidna-moolah.status
+            moolah/echidna-corpus-moolah/**
+            moolah/echidna-moolah.yaml
+            moolah/test/fuzz/**
+          retention-days: 14
+
+  halmos-math:
+    name: Halmos SharesMath
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: harness }
+      - name: Checkout lista-dao/moolah
+        run: |
+          set -e
+          git clone --recurse-submodules --depth 1 https://github.com/lista-dao/moolah.git moolah
+      - name: Install Foundry
+        uses: foundry-rs/foundry-toolchain@v1
+        with: { version: stable }
+      - name: Install Halmos
+        run: |
+          set -e
+          python3 -m pip install --upgrade pip
+          python3 -m pip install halmos
+          halmos --version
+      - name: Overlay harness
+        run: |
+          set -e
+          mkdir -p moolah/test/fuzz
+          cp -r harness/test/fuzz/* moolah/test/fuzz/
+      - name: Run Halmos (SharesMath + LiquidationMath)
+        working-directory: moolah
+        run: |
+          set +e
+          ( halmos --function check_ --contract SharesMathHalmos --root . --solver-timeout-assertion 0; echo "===HALMOS_SPLIT==="; halmos --function check_ --contract LiquidationMathHalmos --root . --solver-timeout-assertion 0 ) > halmos-shares.full.log 2>&1
+          status=$?
+          echo "status=$status" > halmos-shares.status
+          log=halmos-shares.full.log
+          bad=0
+          for pat in 'AesonException' 'not found in PATH' 'Error in $' 'command not found' 'ModuleNotFoundError' 'invalid address'; do
+            if grep -Fq -- "$pat" "$log"; then echo "INVALID_MARKER=$pat"; bad=1; fi
+          done
+          if ! grep -Eq "[0-9]+ passed, [0-9]+ failed, [0-9]+ timeout" "$log"; then echo "MISSING_SUMMARY=halmos_summary"; bad=1; fi
+          echo "HALMOS_STATUS=$status"
+          if [ $bad -eq 0 ]; then echo "RESULT=HAS_SUMMARY"; echo "JOB_VALID=yes"; else echo "RESULT=INVALID"; echo "JOB_VALID=no"; exit 1; fi
+      - name: Upload artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: halmos-shares
+          path: |
+            moolah/halmos-shares.full.log
+            moolah/halmos-shares.status
+            moolah/test/fuzz/**
+          retention-days: 14
