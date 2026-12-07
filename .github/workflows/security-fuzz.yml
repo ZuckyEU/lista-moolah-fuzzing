@@ -53,8 +53,8 @@ jobs:
         working-directory: moolah
         run: |
           set -e
-          if [ -f lib/lista-dao-contracts.git/package.json ]; then (cd lib/lista-dao-contracts.git && npm install --ignore-scripts); fi
-          if [ -f package.json ]; then npm install --ignore-scripts || true; fi
+          if [ -f lib/lista-dao-contracts.git/package.json ]; then (cd lib/lista-dao-contracts.git && npm install --ignore-scripts --legacy-peer-deps); fi
+          if [ -f package.json ]; then npm install --ignore-scripts --legacy-peer-deps || true; fi
       - name: Build target
         working-directory: moolah
         run: |
@@ -141,8 +141,8 @@ jobs:
         working-directory: moolah
         run: |
           set -e
-          if [ -f lib/lista-dao-contracts.git/package.json ]; then (cd lib/lista-dao-contracts.git && npm install --ignore-scripts); fi
-          if [ -f package.json ]; then npm install --ignore-scripts || true; fi
+          if [ -f lib/lista-dao-contracts.git/package.json ]; then (cd lib/lista-dao-contracts.git && npm install --ignore-scripts --legacy-peer-deps); fi
+          if [ -f package.json ]; then npm install --ignore-scripts --legacy-peer-deps || true; fi
       - name: Build target
         working-directory: moolah
         run: |
@@ -207,8 +207,8 @@ jobs:
         working-directory: moolah
         run: |
           set -e
-          if [ -f lib/lista-dao-contracts.git/package.json ]; then (cd lib/lista-dao-contracts.git && npm install --ignore-scripts); fi
-          if [ -f package.json ]; then npm install --ignore-scripts || true; fi
+          if [ -f lib/lista-dao-contracts.git/package.json ]; then (cd lib/lista-dao-contracts.git && npm install --ignore-scripts --legacy-peer-deps); fi
+          if [ -f package.json ]; then npm install --ignore-scripts --legacy-peer-deps || true; fi
       - name: Run Halmos (SharesMath + LiquidationMath)
         working-directory: moolah
         run: |
