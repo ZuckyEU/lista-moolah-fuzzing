@@ -49,6 +49,12 @@ jobs:
           set -e
           mkdir -p moolah/test/fuzz
           cp -r harness/test/fuzz/* moolah/test/fuzz/
+      - name: Install node deps for submodules
+        working-directory: moolah
+        run: |
+          set -e
+          if [ -f lib/lista-dao-contracts.git/package.json ]; then (cd lib/lista-dao-contracts.git && npm install --ignore-scripts); fi
+          if [ -f package.json ]; then npm install --ignore-scripts || true; fi
       - name: Build target
         working-directory: moolah
         run: |
@@ -131,6 +137,12 @@ jobs:
           deployer: "0x30000"
           sender: ["0x10000","0x20000","0x30000","0x40000"]
           YAML
+      - name: Install node deps for submodules
+        working-directory: moolah
+        run: |
+          set -e
+          if [ -f lib/lista-dao-contracts.git/package.json ]; then (cd lib/lista-dao-contracts.git && npm install --ignore-scripts); fi
+          if [ -f package.json ]; then npm install --ignore-scripts || true; fi
       - name: Build target
         working-directory: moolah
         run: |
@@ -191,6 +203,12 @@ jobs:
           set -e
           mkdir -p moolah/test/fuzz
           cp -r harness/test/fuzz/* moolah/test/fuzz/
+      - name: Install node deps for submodules
+        working-directory: moolah
+        run: |
+          set -e
+          if [ -f lib/lista-dao-contracts.git/package.json ]; then (cd lib/lista-dao-contracts.git && npm install --ignore-scripts); fi
+          if [ -f package.json ]; then npm install --ignore-scripts || true; fi
       - name: Run Halmos (SharesMath + LiquidationMath)
         working-directory: moolah
         run: |
