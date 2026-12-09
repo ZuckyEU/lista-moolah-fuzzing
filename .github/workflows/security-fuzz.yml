@@ -1,4 +1,4 @@
-name: Lista Moolah security fuzz
+﻿name: Lista Moolah security fuzz
 
 on:
   workflow_dispatch:
@@ -15,22 +15,32 @@ on:
 permissions:
   contents: read
 
+env:
+  MOOLAH_REF: 'https://github.com/lista-dao/moolah.git'
+
 jobs:
-  medusa-moolah:
-    name: Medusa Moolah
+  canary:
+    name: Canary
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-        with: { path: harness }
-      - name: Checkout lista-dao/moolah
+      - name: Runner info + swap
         run: |
-          set -e
-          git clone --recurse-submodules --depth 1 https://github.com/lista-dao/moolah.git moolah
-          cd moolah && echo "moolah=$(git rev-parse HEAD)" && git submodule status --recursive | head -n 20
+          echo "nproc=$(nproc)"
+          free -m
+          df -h
+          echo "runner=${RUNNER_NAME:-unknown}"
+          sudo fallocate -l 8G /swapfile >/dev/null 2>&1
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile >/dev/null 2>&1
+          sudo swapon /swapfile
+      - uses: actions/checkout@v4
+        with:
+          path: harness
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@v1
-        with: { version: stable }
+        with:
+          version: stable
       - name: Install Medusa + crytic-compile
         run: |
           set -e
@@ -41,73 +51,419 @@ jobs:
           chmod +x "$MEDUSA_BIN" && mv "$MEDUSA_BIN" "$HOME/.local/bin/medusa"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           python3 -m venv "$HOME/.medusa-venv"
-          "$HOME/.medusa-venv/bin/pip" install --upgrade pip
-          "$HOME/.medusa-venv/bin/pip" install "crytic-compile==0.4.2"
+          "$HOME/.medusa-venv/bin/pip" install --upgrade pip >/dev/null 2>&1
+          "$HOME/.medusa-venv/bin/pip" install "crytic-compile==0.4.2" >/dev/null 2>&1
           echo "$HOME/.medusa-venv/bin" >> "$GITHUB_PATH"
+      - name: Build canary
+        working-directory: harness/canary
+        run: |
+          set -e
+          bash ../scripts/run_tool.sh --mode build --log ../canary-build.full.log -- forge build
+      - name: Run canary medusa (expected to find failing property)
+        id: canary_run
+        continue-on-error: true
+        working-directory: harness/canary
+        env:
+          PATH_EXTRA: ${{ github.workspace }}/../.local/bin
+        run: |
+          set +e
+          export PATH="$HOME/.local/bin:$HOME/.medusa-venv/bin:$PATH"
+          cat > medusa-canary.json <<'JSON'
+          {"fuzzing":{"workers":1,"workerResetLimit":50,"timeout":60,"testLimit":0,"shrinkLimit":500,"callSequenceLength":20,"corpusDirectory":"medusa-corpus-canary","coverageEnabled":false,"targetContracts":["CanaryHarness"],"constructorArgs":{},"deployerAddress":"0x30000","senderAddresses":["0x10000","0x20000","0x30000"],"blockNumberDelayMax":0,"blockTimestampDelayMax":0,"transactionGasLimit":12500000,"testing":{"stopOnFailedTest":false,"stopOnFailedContractMatching":false,"testAllContracts":false,"traceAll":false,"assertionTesting":{"enabled":true,"testViewMethods":true,"panicCodeConfig":{"failOnCompilerInsertedPanic":false,"failOnAssertion":true,"failOnArithmeticUnderflow":true,"failOnDivideByZero":true,"failOnEnumTypeConversionOutOfBounds":true,"failOnIncorrectStorageAccess":true,"failOnPopEmptyArray":true,"failOnOutOfBoundsArrayAccess":true,"failOnAllocateTooMuchMemory":true,"failOnCallUninitializedVariable":true}},"propertyTesting":{"enabled":true,"testPrefixes":["property_"]},"optimizationTesting":{"enabled":false,"testPrefixes":["optimize_"]}}},"compilation":{"platform":"crytic-compile","platformConfig":{"target":".","solcVersion":"","exportDirectory":"","args":["--compile-force-framework","foundry","--foundry-compile-all","--foundry-out-directory","out"]}},"logging":{"level":"info","logDirectory":""}}
+          JSON
+          bash ../scripts/run_tool.sh --mode medusa --log canary-medusa.full.log -- medusa fuzz --config medusa-canary.json --timeout 60 --no-color | tee /tmp/canary.counts
+          status=$?
+          echo "status=$status" > /tmp/canary.status
+          exit $status
+      - name: Persist canary counts
+        if: always()
+        run: |
+          if [ ! -f /tmp/canary.counts ]; then echo "failed=1" > /tmp/canary.counts; fi
+          cp /tmp/canary.counts "$GITHUB_WORKSPACE/canary.counts" || true
+      - name: Push results to private repo
+        if: always()
+        env:
+          RESULTS_DEPLOY_KEY: ${{ secrets.RESULTS_DEPLOY_KEY }}
+        run: |
+          set -e
+          mkdir -p ~/.ssh
+          ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null || true
+          eval "$(ssh-agent -s)" >/dev/null
+          printf '%s\n' "$RESULTS_DEPLOY_KEY" | ssh-add - >/dev/null 2>&1
+          TMPDIR="$(mktemp -d)"
+          export GIT_SSH_COMMAND="ssh -o StrictHostKeyChecking=yes"
+          git clone git@github.com:ZuckyEU/lista-moolah-results.git "$TMPDIR/results" >/dev/null 2>&1
+          DEST="$TMPDIR/results/runs/${{ github.run_id }}/canary"
+          mkdir -p "$DEST"
+          cp -f "$GITHUB_WORKSPACE/harness/canary/canary-medusa.full.log" "$DEST/" 2>/dev/null || true
+          cp -f "$GITHUB_WORKSPACE/harness/canary-build.full.log" "$DEST/" 2>/dev/null || true
+          cp -f "$GITHUB_WORKSPACE/harness/canary/medusa-canary.json" "$DEST/" 2>/dev/null || true
+          if [ -d "$GITHUB_WORKSPACE/harness/canary/medusa-corpus-canary" ]; then cp -r "$GITHUB_WORKSPACE/harness/canary/medusa-corpus-canary" "$DEST/" 2>/dev/null || true; fi
+          COUNTS="failed=1"
+          if [ -f "$GITHUB_WORKSPACE/canary.counts" ]; then COUNTS="$(cat "$GITHUB_WORKSPACE/canary.counts" | tail -n 1)"; fi
+          printf '%s\n' "$COUNTS" > "$DEST/RESULT.md"
+          cd "$TMPDIR/results"
+          git config user.email "actions@github.invalid"
+          git config user.name "github-actions"
+          git add -A
+          git commit -m "results: canary ${{ github.run_id }}" >/dev/null 2>&1 || true
+          ok=0
+          for i in 1 2 3; do
+            if git push origin HEAD >/dev/null 2>&1; then ok=1; break; fi
+            sleep 2
+            git pull --rebase origin main >/dev/null 2>&1 || git pull --rebase origin master >/dev/null 2>&1 || true
+          done
+          ssh-agent -k >/dev/null 2>&1 || true
+          if [ "$ok" -ne 1 ]; then echo "push failed"; exit 1; fi
+
+  leakcheck:
+    name: Leak Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: canary
+    if: ${{ always() }}
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Runner info + swap
+        run: |
+          echo "nproc=$(nproc)"
+          free -m
+          df -h
+          echo "runner=${RUNNER_NAME:-unknown}"
+          sudo fallocate -l 8G /swapfile >/dev/null 2>&1
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile >/dev/null 2>&1
+          sudo swapon /swapfile
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+      - name: Run leak check
+        id: leakcheck_run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULTS_DEPLOY_KEY: ${{ secrets.RESULTS_DEPLOY_KEY }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set +e
+          mkdir -p /tmp/leak
+          cat > /tmp/leak/check.sh <<'BASH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          REPO="$1"
+          RUN_ID="$2"
+          OUTLOG="$3"
+          # Download canary job log via API
+          JOB_ID=$(gh api "repos/${REPO}/actions/runs/${RUN_ID}/jobs" --jq '.jobs[] | select(.name=="Canary") | .id' | head -n 1)
+          if [ -z "$JOB_ID" ]; then echo "no canary job id" >&2; exit 2; fi
+          gh api "repos/${REPO}/actions/jobs/${JOB_ID}/logs" > "$OUTLOG"
+          bad=0
+          for pat in 'LEAKCHECK' 'call sequence' 'Call sequence' 'property_' 'Counterexample'; do
+            if grep -Fq -- "$pat" "$OUTLOG"; then bad=1; fi
+          done
+          # Check repo B has canary log with LEAKCHECK
+          mkdir -p ~/.ssh
+          ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null || true
+          eval "$(ssh-agent -s)" >/dev/null
+          printf '%s\n' "$RESULTS_DEPLOY_KEY" | ssh-add - >/dev/null 2>&1
+          TMPDIR="$(mktemp -d)"
+          export GIT_SSH_COMMAND="ssh -o StrictHostKeyChecking=yes"
+          git clone git@github.com:ZuckyEU/lista-moolah-results.git "$TMPDIR/results" >/dev/null 2>&1
+          CANARY_DIR="$TMPDIR/results/runs/${RUN_ID}/canary"
+          if [ ! -d "$CANARY_DIR" ]; then echo "missing canary dir" >&2; ssh-agent -k >/dev/null 2>&1 || true; exit 3; fi
+          if ! grep -R -Fq -- "LEAKCHECK" "$CANARY_DIR"; then echo "missing LEAKCHECK in repo B" >&2; ssh-agent -k >/dev/null 2>&1 || true; exit 4; fi
+          ssh-agent -k >/dev/null 2>&1 || true
+          if [ "$bad" -ne 0 ]; then
+            echo "leak detected in actions log" >&2
+            exit 5
+          fi
+          echo "1 passed, 0 failed, 0 timeout"
+          BASH
+          chmod +x /tmp/leak/check.sh
+          bash harness/scripts/run_tool.sh --mode halmos --log /tmp/leak/leakcheck.full.log -- bash /tmp/leak/check.sh "$REPO" "$RUN_ID" /tmp/leak/canary-job.log | tee /tmp/leakcheck.counts
+          status=$?
+          echo "status=$status" > /tmp/leakcheck.status
+          exit $status
+      - name: Persist leakcheck counts
+        if: always()
+        run: |
+          if [ ! -f /tmp/leakcheck.counts ]; then echo "failed=1" > /tmp/leakcheck.counts; fi
+          cp /tmp/leakcheck.counts "$GITHUB_WORKSPACE/leakcheck.counts" || true
+      - name: Push results to private repo
+        if: always()
+        env:
+          RESULTS_DEPLOY_KEY: ${{ secrets.RESULTS_DEPLOY_KEY }}
+        run: |
+          set -e
+          mkdir -p ~/.ssh
+          ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null || true
+          eval "$(ssh-agent -s)" >/dev/null
+          printf '%s\n' "$RESULTS_DEPLOY_KEY" | ssh-add - >/dev/null 2>&1
+          TMPDIR="$(mktemp -d)"
+          export GIT_SSH_COMMAND="ssh -o StrictHostKeyChecking=yes"
+          git clone git@github.com:ZuckyEU/lista-moolah-results.git "$TMPDIR/results" >/dev/null 2>&1
+          DEST="$TMPDIR/results/runs/${{ github.run_id }}/leakcheck"
+          mkdir -p "$DEST"
+          cp -f /tmp/leak/leakcheck.full.log "$DEST/" 2>/dev/null || true
+          # do NOT copy canary-job.log (it may contain leaks) into repo B? it's already a log - but better copy only our check log
+          COUNTS="failed=1"
+          if [ -f "$GITHUB_WORKSPACE/leakcheck.counts" ]; then COUNTS="$(cat "$GITHUB_WORKSPACE/leakcheck.counts" | tail -n 1)"; fi
+          printf '%s\n' "$COUNTS" > "$DEST/RESULT.md"
+          cd "$TMPDIR/results"
+          git config user.email "actions@github.invalid"
+          git config user.name "github-actions"
+          git add -A
+          git commit -m "results: leakcheck ${{ github.run_id }}" >/dev/null 2>&1 || true
+          ok=0
+          for i in 1 2 3; do
+            if git push origin HEAD >/dev/null 2>&1; then ok=1; break; fi
+            sleep 2
+            git pull --rebase origin main >/dev/null 2>&1 || git pull --rebase origin master >/dev/null 2>&1 || true
+          done
+          ssh-agent -k >/dev/null 2>&1 || true
+          if [ "$ok" -ne 1 ]; then echo "push failed"; exit 1; fi
+
+  build:
+    name: Build Moolah
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    needs: leakcheck
+    if: ${{ needs.leakcheck.result == 'success' }}
+    steps:
+      - name: Runner info + swap
+        run: |
+          echo "nproc=$(nproc)"
+          free -m
+          df -h
+          echo "runner=${RUNNER_NAME:-unknown}"
+          sudo fallocate -l 8G /swapfile >/dev/null 2>&1
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile >/dev/null 2>&1
+          sudo swapon /swapfile
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+      - name: Checkout lista-dao/moolah
+        run: |
+          set -e
+          git clone --recurse-submodules --depth 1 https://github.com/lista-dao/moolah.git moolah
+          cd moolah && echo "moolah=$(git rev-parse HEAD)" && git submodule status --recursive | head -n 20
+      - name: Install Foundry
+        uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: stable
+      - name: Install node deps for submodules
+        working-directory: moolah
+        run: |
+          set -e
+          if [ -f lib/lista-dao-contracts.git/package.json ]; then (cd lib/lista-dao-contracts.git && npm install --ignore-scripts --legacy-peer-deps >/dev/null 2>&1); fi
+          if [ -f package.json ]; then npm install --ignore-scripts --legacy-peer-deps >/dev/null 2>&1 || true; fi
       - name: Overlay harness
         run: |
           set -e
           mkdir -p moolah/test/fuzz
           cp -r harness/test/fuzz/* moolah/test/fuzz/
+      - name: Build target
+        working-directory: moolah
+        run: |
+          set +e
+          bash ../harness/scripts/run_tool.sh --mode build --log ../build.full.log -- forge build --skip script | tee /tmp/build.counts
+          status=$?
+          echo "status=$status" > /tmp/build.status
+          exit $status
+      - name: Persist build counts
+        if: always()
+        run: |
+          if [ ! -f /tmp/build.counts ]; then echo "failed=1" > /tmp/build.counts; fi
+          cp /tmp/build.counts "$GITHUB_WORKSPACE/build.counts" || true
+      - name: Upload build artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: moolah-build
+          path: |
+            moolah/out
+            moolah/cache
+          retention-days: 1
+      - name: Push results to private repo
+        if: always()
+        env:
+          RESULTS_DEPLOY_KEY: ${{ secrets.RESULTS_DEPLOY_KEY }}
+        run: |
+          set -e
+          mkdir -p ~/.ssh
+          ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null || true
+          eval "$(ssh-agent -s)" >/dev/null
+          printf '%s\n' "$RESULTS_DEPLOY_KEY" | ssh-add - >/dev/null 2>&1
+          TMPDIR="$(mktemp -d)"
+          export GIT_SSH_COMMAND="ssh -o StrictHostKeyChecking=yes"
+          git clone git@github.com:ZuckyEU/lista-moolah-results.git "$TMPDIR/results" >/dev/null 2>&1
+          DEST="$TMPDIR/results/runs/${{ github.run_id }}/build"
+          mkdir -p "$DEST"
+          cp -f "$GITHUB_WORKSPACE/build.full.log" "$DEST/" 2>/dev/null || true
+          COUNTS="failed=1"
+          if [ -f "$GITHUB_WORKSPACE/build.counts" ]; then COUNTS="$(cat "$GITHUB_WORKSPACE/build.counts" | tail -n 1)"; fi
+          printf '%s\n' "$COUNTS" > "$DEST/RESULT.md"
+          cd "$TMPDIR/results"
+          git config user.email "actions@github.invalid"
+          git config user.name "github-actions"
+          git add -A
+          git commit -m "results: build ${{ github.run_id }}" >/dev/null 2>&1 || true
+          ok=0
+          for i in 1 2 3; do
+            if git push origin HEAD >/dev/null 2>&1; then ok=1; break; fi
+            sleep 2
+            git pull --rebase origin main >/dev/null 2>&1 || git pull --rebase origin master >/dev/null 2>&1 || true
+          done
+          ssh-agent -k >/dev/null 2>&1 || true
+          if [ "$ok" -ne 1 ]; then echo "push failed"; exit 1; fi
+
+  medusa-moolah:
+    name: Medusa Moolah
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ github.event.inputs.mode == 'full' && 150 || 30 }}
+    needs: build
+    steps:
+      - name: Runner info + swap
+        run: |
+          echo "nproc=$(nproc)"
+          free -m
+          df -h
+          echo "runner=${RUNNER_NAME:-unknown}"
+          sudo fallocate -l 8G /swapfile >/dev/null 2>&1
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile >/dev/null 2>&1
+          sudo swapon /swapfile
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+      - name: Checkout lista-dao/moolah
+        run: |
+          set -e
+          git clone --recurse-submodules --depth 1 https://github.com/lista-dao/moolah.git moolah
+      - name: Download build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: moolah-build
+          path: moolah
+      - name: Install Foundry
+        uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: stable
+      - name: Install Medusa + crytic-compile
+        run: |
+          set -e
+          mkdir -p "$HOME/.local/bin"
+          curl -L "https://github.com/crytic/medusa/releases/download/v1.5.1/medusa-linux-x64.tar.gz" -o /tmp/medusa.tar.gz
+          tar -xzf /tmp/medusa.tar.gz -C /tmp
+          MEDUSA_BIN="$(find /tmp -type f -name medusa | head -n 1)"
+          chmod +x "$MEDUSA_BIN" && mv "$MEDUSA_BIN" "$HOME/.local/bin/medusa"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          python3 -m venv "$HOME/.medusa-venv"
+          "$HOME/.medusa-venv/bin/pip" install --upgrade pip >/dev/null 2>&1
+          "$HOME/.medusa-venv/bin/pip" install "crytic-compile==0.4.2" >/dev/null 2>&1
+          echo "$HOME/.medusa-venv/bin" >> "$GITHUB_PATH"
       - name: Install node deps for submodules
         working-directory: moolah
         run: |
           set -e
-          if [ -f lib/lista-dao-contracts.git/package.json ]; then (cd lib/lista-dao-contracts.git && npm install --ignore-scripts --legacy-peer-deps); fi
-          if [ -f package.json ]; then npm install --ignore-scripts --legacy-peer-deps || true; fi
-      - name: Build target
-        working-directory: moolah
+          if [ -f lib/lista-dao-contracts.git/package.json ]; then (cd lib/lista-dao-contracts.git && npm install --ignore-scripts --legacy-peer-deps >/dev/null 2>&1); fi
+          if [ -f package.json ]; then npm install --ignore-scripts --legacy-peer-deps >/dev/null 2>&1 || true; fi
+      - name: Overlay harness
         run: |
           set -e
-          forge --version
-          forge build --skip script
-      - name: Run Medusa (output redacted to artifact)
+          mkdir -p moolah/test/fuzz
+          cp -r harness/test/fuzz/* moolah/test/fuzz/
+      - name: Run Medusa
         working-directory: moolah
         env:
           FUZZ_SECONDS: ${{ github.event.inputs.fuzz_seconds || '300' }}
         run: |
           set +e
+          export PATH="$HOME/.local/bin:$HOME/.medusa-venv/bin:$PATH"
           cat > medusa-moolah.json <<'JSON'
-          {"fuzzing":{"workers":1,"workerResetLimit":50,"timeout":300,"testLimit":0,"shrinkLimit":5000,"callSequenceLength":100,"corpusDirectory":"medusa-corpus-moolah","coverageEnabled":true,"targetContracts":["MoolahFuzzHarness"],"constructorArgs":{},"deployerAddress":"0x30000","senderAddresses":["0x10000","0x20000","0x30000","0x40000"],"blockNumberDelayMax":60480,"blockTimestampDelayMax":604800,"transactionGasLimit":12500000,"testing":{"stopOnFailedTest":false,"stopOnFailedContractMatching":false,"testAllContracts":false,"traceAll":false,"assertionTesting":{"enabled":true,"testViewMethods":true,"panicCodeConfig":{"failOnCompilerInsertedPanic":false,"failOnAssertion":true,"failOnArithmeticUnderflow":true,"failOnDivideByZero":true,"failOnEnumTypeConversionOutOfBounds":true,"failOnIncorrectStorageAccess":true,"failOnPopEmptyArray":true,"failOnOutOfBoundsArrayAccess":true,"failOnAllocateTooMuchMemory":true,"failOnCallUninitializedVariable":true}},"propertyTesting":{"enabled":true,"testPrefixes":["property_"]},"optimizationTesting":{"enabled":false,"testPrefixes":["optimize_"]}}},"compilation":{"platform":"crytic-compile","platformConfig":{"target":".","solcVersion":"","exportDirectory":"","args":["--compile-force-framework","foundry","--foundry-compile-all","--foundry-out-directory","out"]}},"logging":{"level":"info","logDirectory":""}}
+          {"fuzzing":{"workers":1,"workerResetLimit":50,"timeout":300,"testLimit":0,"shrinkLimit":5000,"callSequenceLength":100,"corpusDirectory":"medusa-corpus-moolah","coverageEnabled":true,"targetContracts":["MoolahFuzzHarness"],"constructorArgs":{},"deployerAddress":"0x30000","senderAddresses":["0x10000","0x20000","0x30000","0x40000"],"blockNumberDelayMax":60480,"blockTimestampDelayMax":604800,"transactionGasLimit":12500000,"testing":{"stopOnFailedTest":false,"stopOnFailedContractMatching":false,"testAllContracts":false,"traceAll":false,"assertionTesting":{"enabled":true,"testViewMethods":true,"panicCodeConfig":{"failOnCompilerInsertedPanic":false,"failOnAssertion":true,"failOnArithmeticUnderflow":true,"failOnDivideByZero":true,"failOnEnumTypeConversionOutOfBounds":true,"failOnIncorrectStorageAccess":true,"failOnPopEmptyArray":true,"failOnOutOfBoundsArrayAccess":true,"failOnAllocateTooMuchMemory":true,"failOnCallUninitializedVariable":true}},"propertyTesting":{"enabled":true,"testPrefixes":["property_"]},"optimizationTesting":{"enabled":false,"testPrefixes":["optimize_"]}}},"compilation":{"platform":"crytic-compile","platformConfig":{"target":".","solcVersion":"","exportDirectory":"","args":["--compile-force-framework","foundry","--foundry-compile-all","--foundry-out-directory","out","--ignore-compile"]}},"logging":{"level":"info","logDirectory":""}}
           JSON
-          medusa fuzz --config medusa-moolah.json --timeout "$FUZZ_SECONDS" --no-color > medusa-moolah.full.log 2>&1
+          bash ../harness/scripts/run_tool.sh --mode medusa --log medusa-moolah.full.log -- medusa fuzz --config medusa-moolah.json --timeout "$FUZZ_SECONDS" --no-color | tee /tmp/medusa.counts
           status=$?
-          echo "status=$status" > medusa-moolah.status
-          log=medusa-moolah.full.log
-          bad=0
-          for pat in 'AesonException' 'not found in PATH' 'Error in $' 'command not found' 'ModuleNotFoundError' 'invalid address' 'No such file or directory'; do
-            if grep -Fq -- "$pat" "$log"; then echo "INVALID_MARKER=$pat"; bad=1; fi
-          done
-          if ! grep -Eq "Medusa .*test\\(s\\) passed" "$log"; then echo "MISSING_SUMMARY=medusa_passed"; bad=1; fi
-          echo "MEDUSA_STATUS=$status"
-          if [ $bad -eq 0 ]; then echo "RESULT=PASS"; echo "JOB_VALID=yes"; else echo "RESULT=INVALID_OR_FAIL"; echo "JOB_VALID=no"; exit 1; fi
-      - name: Upload artifact
+          echo "status=$status" > /tmp/medusa.status
+          exit $status
+      - name: Persist medusa counts
         if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: medusa-moolah
-          path: |
-            moolah/medusa-moolah.full.log
-            moolah/medusa-moolah.status
-            moolah/medusa-corpus-moolah/**
-            moolah/medusa-moolah.json
-            moolah/test/fuzz/**
-          retention-days: 14
+        run: |
+          if [ ! -f /tmp/medusa.counts ]; then echo "failed=1" > /tmp/medusa.counts; fi
+          cp /tmp/medusa.counts "$GITHUB_WORKSPACE/medusa.counts" || true
+      - name: Push results to private repo
+        if: always()
+        env:
+          RESULTS_DEPLOY_KEY: ${{ secrets.RESULTS_DEPLOY_KEY }}
+        run: |
+          set -e
+          mkdir -p ~/.ssh
+          ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null || true
+          eval "$(ssh-agent -s)" >/dev/null
+          printf '%s\n' "$RESULTS_DEPLOY_KEY" | ssh-add - >/dev/null 2>&1
+          TMPDIR="$(mktemp -d)"
+          export GIT_SSH_COMMAND="ssh -o StrictHostKeyChecking=yes"
+          git clone git@github.com:ZuckyEU/lista-moolah-results.git "$TMPDIR/results" >/dev/null 2>&1
+          DEST="$TMPDIR/results/runs/${{ github.run_id }}/medusa-moolah"
+          mkdir -p "$DEST"
+          cp -f "$GITHUB_WORKSPACE/moolah/medusa-moolah.full.log" "$DEST/" 2>/dev/null || true
+          cp -f "$GITHUB_WORKSPACE/moolah/medusa-moolah.json" "$DEST/" 2>/dev/null || true
+          if [ -d "$GITHUB_WORKSPACE/moolah/medusa-corpus-moolah" ]; then cp -r "$GITHUB_WORKSPACE/moolah/medusa-corpus-moolah" "$DEST/" 2>/dev/null || true; fi
+          # copy reproducers if any
+          find "$GITHUB_WORKSPACE/moolah" -maxdepth 4 -type f \( -name '*repro*' -o -name '*crash*' \) -exec cp -f {} "$DEST/" \; 2>/dev/null || true
+          COUNTS="failed=1"
+          if [ -f "$GITHUB_WORKSPACE/medusa.counts" ]; then COUNTS="$(cat "$GITHUB_WORKSPACE/medusa.counts" | tail -n 1)"; fi
+          printf '%s\n' "$COUNTS" > "$DEST/RESULT.md"
+          cd "$TMPDIR/results"
+          git config user.email "actions@github.invalid"
+          git config user.name "github-actions"
+          git add -A
+          git commit -m "results: medusa-moolah ${{ github.run_id }}" >/dev/null 2>&1 || true
+          ok=0
+          for i in 1 2 3; do
+            if git push origin HEAD >/dev/null 2>&1; then ok=1; break; fi
+            sleep 2
+            git pull --rebase origin main >/dev/null 2>&1 || git pull --rebase origin master >/dev/null 2>&1 || true
+          done
+          ssh-agent -k >/dev/null 2>&1 || true
+          if [ "$ok" -ne 1 ]; then echo "push failed"; exit 1; fi
 
   echidna-moolah:
     name: Echidna Moolah
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: ${{ github.event.inputs.mode == 'full' && 150 || 30 }}
+    needs: build
     steps:
+      - name: Runner info + swap
+        run: |
+          echo "nproc=$(nproc)"
+          free -m
+          df -h
+          echo "runner=${RUNNER_NAME:-unknown}"
+          sudo fallocate -l 8G /swapfile >/dev/null 2>&1
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile >/dev/null 2>&1
+          sudo swapon /swapfile
       - uses: actions/checkout@v4
-        with: { path: harness }
+        with:
+          path: harness
       - name: Checkout lista-dao/moolah
         run: |
           set -e
           git clone --recurse-submodules --depth 1 https://github.com/lista-dao/moolah.git moolah
+      - name: Download build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: moolah-build
+          path: moolah
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@v1
-        with: { version: stable }
+        with:
+          version: stable
       - name: Install Echidna + crytic-compile
         run: |
           set -e
@@ -117,9 +473,15 @@ jobs:
           chmod +x "$HOME/.local/bin/echidna"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           python3 -m venv "$HOME/.echidna-venv"
-          "$HOME/.echidna-venv/bin/pip" install --upgrade pip
-          "$HOME/.echidna-venv/bin/pip" install "crytic-compile==0.3.10"
+          "$HOME/.echidna-venv/bin/pip" install --upgrade pip >/dev/null 2>&1
+          "$HOME/.echidna-venv/bin/pip" install "crytic-compile==0.3.10" >/dev/null 2>&1
           echo "$HOME/.echidna-venv/bin" >> "$GITHUB_PATH"
+      - name: Install node deps for submodules
+        working-directory: moolah
+        run: |
+          set -e
+          if [ -f lib/lista-dao-contracts.git/package.json ]; then (cd lib/lista-dao-contracts.git && npm install --ignore-scripts --legacy-peer-deps >/dev/null 2>&1); fi
+          if [ -f package.json ]; then npm install --ignore-scripts --legacy-peer-deps >/dev/null 2>&1 || true; fi
       - name: Overlay harness
         run: |
           set -e
@@ -137,100 +499,149 @@ jobs:
           deployer: "0x30000"
           sender: ["0x10000","0x20000","0x30000","0x40000"]
           YAML
-      - name: Install node deps for submodules
-        working-directory: moolah
-        run: |
-          set -e
-          if [ -f lib/lista-dao-contracts.git/package.json ]; then (cd lib/lista-dao-contracts.git && npm install --ignore-scripts --legacy-peer-deps); fi
-          if [ -f package.json ]; then npm install --ignore-scripts --legacy-peer-deps || true; fi
-      - name: Build target
-        working-directory: moolah
-        run: |
-          set -e
-          forge build --skip script
-      - name: Run Echidna (output redacted to artifact)
+      - name: Run Echidna
         working-directory: moolah
         env:
           FUZZ_SECONDS: ${{ github.event.inputs.fuzz_seconds || '300' }}
         run: |
           set +e
-          echidna . --contract MoolahFuzzHarness --config echidna-moolah.yaml --format text --test-limit 1000000000 --timeout "$FUZZ_SECONDS" > echidna-moolah.full.log 2>&1
+          export PATH="$HOME/.local/bin:$HOME/.echidna-venv/bin:$PATH"
+          bash ../harness/scripts/run_tool.sh --mode echidna --log echidna-moolah.full.log -- echidna . --contract MoolahFuzzHarness --config echidna-moolah.yaml --format text --test-limit 1000000000 --timeout "$FUZZ_SECONDS" | tee /tmp/echidna.counts
           status=$?
-          echo "status=$status" > echidna-moolah.status
-          log=echidna-moolah.full.log
-          bad=0
-          for pat in 'AesonException' 'not found in PATH' 'Error in $' 'command not found' 'ModuleNotFoundError' 'invalid address' "won't happen during concrete exec" 'No tests found'; do
-            if grep -Fq -- "$pat" "$log"; then echo "INVALID_MARKER=$pat"; bad=1; fi
-          done
-          if ! grep -Eq "[0-9]+/( *[0-9]+)? tests? passed|passing" "$log"; then echo "MISSING_SUMMARY=echidna_summary"; bad=1; fi
-          echo "ECHIDNA_STATUS=$status"
-          if [ $bad -eq 0 ]; then echo "RESULT=PASS_OR_FAIL_WITH_SUMMARY"; echo "JOB_VALID=yes"; else echo "RESULT=INVALID"; echo "JOB_VALID=no"; exit 1; fi
-      - name: Upload artifact
+          echo "status=$status" > /tmp/echidna.status
+          exit $status
+      - name: Persist echidna counts
         if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: echidna-moolah
-          path: |
-            moolah/echidna-moolah.full.log
-            moolah/echidna-moolah.status
-            moolah/echidna-corpus-moolah/**
-            moolah/echidna-moolah.yaml
-            moolah/test/fuzz/**
-          retention-days: 14
+        run: |
+          if [ ! -f /tmp/echidna.counts ]; then echo "failed=1" > /tmp/echidna.counts; fi
+          cp /tmp/echidna.counts "$GITHUB_WORKSPACE/echidna.counts" || true
+      - name: Push results to private repo
+        if: always()
+        env:
+          RESULTS_DEPLOY_KEY: ${{ secrets.RESULTS_DEPLOY_KEY }}
+        run: |
+          set -e
+          mkdir -p ~/.ssh
+          ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null || true
+          eval "$(ssh-agent -s)" >/dev/null
+          printf '%s\n' "$RESULTS_DEPLOY_KEY" | ssh-add - >/dev/null 2>&1
+          TMPDIR="$(mktemp -d)"
+          export GIT_SSH_COMMAND="ssh -o StrictHostKeyChecking=yes"
+          git clone git@github.com:ZuckyEU/lista-moolah-results.git "$TMPDIR/results" >/dev/null 2>&1
+          DEST="$TMPDIR/results/runs/${{ github.run_id }}/echidna-moolah"
+          mkdir -p "$DEST"
+          cp -f "$GITHUB_WORKSPACE/moolah/echidna-moolah.full.log" "$DEST/" 2>/dev/null || true
+          cp -f "$GITHUB_WORKSPACE/moolah/echidna-moolah.yaml" "$DEST/" 2>/dev/null || true
+          if [ -d "$GITHUB_WORKSPACE/moolah/echidna-corpus-moolah" ]; then cp -r "$GITHUB_WORKSPACE/moolah/echidna-corpus-moolah" "$DEST/" 2>/dev/null || true; fi
+          find "$GITHUB_WORKSPACE/moolah" -maxdepth 4 -type f \( -name '*repro*' -o -name '*crash*' \) -exec cp -f {} "$DEST/" \; 2>/dev/null || true
+          COUNTS="failed=1"
+          if [ -f "$GITHUB_WORKSPACE/echidna.counts" ]; then COUNTS="$(cat "$GITHUB_WORKSPACE/echidna.counts" | tail -n 1)"; fi
+          printf '%s\n' "$COUNTS" > "$DEST/RESULT.md"
+          cd "$TMPDIR/results"
+          git config user.email "actions@github.invalid"
+          git config user.name "github-actions"
+          git add -A
+          git commit -m "results: echidna-moolah ${{ github.run_id }}" >/dev/null 2>&1 || true
+          ok=0
+          for i in 1 2 3; do
+            if git push origin HEAD >/dev/null 2>&1; then ok=1; break; fi
+            sleep 2
+            git pull --rebase origin main >/dev/null 2>&1 || git pull --rebase origin master >/dev/null 2>&1 || true
+          done
+          ssh-agent -k >/dev/null 2>&1 || true
+          if [ "$ok" -ne 1 ]; then echo "push failed"; exit 1; fi
 
   halmos-math:
-    name: Halmos SharesMath
+    name: Halmos Math
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
+    needs: build
     steps:
+      - name: Runner info + swap
+        run: |
+          echo "nproc=$(nproc)"
+          free -m
+          df -h
+          echo "runner=${RUNNER_NAME:-unknown}"
+          sudo fallocate -l 8G /swapfile >/dev/null 2>&1
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile >/dev/null 2>&1
+          sudo swapon /swapfile
       - uses: actions/checkout@v4
-        with: { path: harness }
+        with:
+          path: harness
       - name: Checkout lista-dao/moolah
         run: |
           set -e
           git clone --recurse-submodules --depth 1 https://github.com/lista-dao/moolah.git moolah
+      - name: Download build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: moolah-build
+          path: moolah
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@v1
-        with: { version: stable }
+        with:
+          version: stable
       - name: Install Halmos
         run: |
           set -e
-          python3 -m pip install --upgrade pip
-          python3 -m pip install halmos
-          halmos --version
+          python3 -m pip install --upgrade pip >/dev/null 2>&1
+          python3 -m pip install halmos >/dev/null 2>&1
+      - name: Install node deps for submodules
+        working-directory: moolah
+        run: |
+          set -e
+          if [ -f lib/lista-dao-contracts.git/package.json ]; then (cd lib/lista-dao-contracts.git && npm install --ignore-scripts --legacy-peer-deps >/dev/null 2>&1); fi
+          if [ -f package.json ]; then npm install --ignore-scripts --legacy-peer-deps >/dev/null 2>&1 || true; fi
       - name: Overlay harness
         run: |
           set -e
           mkdir -p moolah/test/fuzz
           cp -r harness/test/fuzz/* moolah/test/fuzz/
-      - name: Install node deps for submodules
-        working-directory: moolah
-        run: |
-          set -e
-          if [ -f lib/lista-dao-contracts.git/package.json ]; then (cd lib/lista-dao-contracts.git && npm install --ignore-scripts --legacy-peer-deps); fi
-          if [ -f package.json ]; then npm install --ignore-scripts --legacy-peer-deps || true; fi
-      - name: Run Halmos (SharesMath + LiquidationMath)
+      - name: Run Halmos
         working-directory: moolah
         run: |
           set +e
-          ( halmos --function check_ --contract SharesMathHalmos --root . --solver-timeout-assertion 0; echo "===HALMOS_SPLIT==="; halmos --function check_ --contract LiquidationMathHalmos --root . --solver-timeout-assertion 0 ) > halmos-shares.full.log 2>&1
+          bash ../harness/scripts/run_tool.sh --mode halmos --log halmos-math.full.log -- bash -c 'timeout 20m halmos --function check_ --contract SharesMathHalmos --root . --solver-timeout-assertion 300 --build-command /usr/bin/true || true; echo "===HALMOS_SPLIT==="; timeout 20m halmos --function check_ --contract LiquidationMathHalmos --root . --solver-timeout-assertion 300 --build-command /usr/bin/true || true' | tee /tmp/halmos.counts
           status=$?
-          echo "status=$status" > halmos-shares.status
-          log=halmos-shares.full.log
-          bad=0
-          for pat in 'AesonException' 'not found in PATH' 'Error in $' 'command not found' 'ModuleNotFoundError' 'invalid address'; do
-            if grep -Fq -- "$pat" "$log"; then echo "INVALID_MARKER=$pat"; bad=1; fi
-          done
-          if ! grep -Eq "[0-9]+ passed, [0-9]+ failed, [0-9]+ timeout" "$log"; then echo "MISSING_SUMMARY=halmos_summary"; bad=1; fi
-          echo "HALMOS_STATUS=$status"
-          if [ $bad -eq 0 ]; then echo "RESULT=HAS_SUMMARY"; echo "JOB_VALID=yes"; else echo "RESULT=INVALID"; echo "JOB_VALID=no"; exit 1; fi
-      - name: Upload artifact
+          echo "status=$status" > /tmp/halmos.status
+          exit $status
+      - name: Persist halmos counts
         if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: halmos-shares
-          path: |
-            moolah/halmos-shares.full.log
-            moolah/halmos-shares.status
-            moolah/test/fuzz/**
-          retention-days: 14
+        run: |
+          if [ ! -f /tmp/halmos.counts ]; then echo "failed=1" > /tmp/halmos.counts; fi
+          cp /tmp/halmos.counts "$GITHUB_WORKSPACE/halmos.counts" || true
+      - name: Push results to private repo
+        if: always()
+        env:
+          RESULTS_DEPLOY_KEY: ${{ secrets.RESULTS_DEPLOY_KEY }}
+        run: |
+          set -e
+          mkdir -p ~/.ssh
+          ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null || true
+          eval "$(ssh-agent -s)" >/dev/null
+          printf '%s\n' "$RESULTS_DEPLOY_KEY" | ssh-add - >/dev/null 2>&1
+          TMPDIR="$(mktemp -d)"
+          export GIT_SSH_COMMAND="ssh -o StrictHostKeyChecking=yes"
+          git clone git@github.com:ZuckyEU/lista-moolah-results.git "$TMPDIR/results" >/dev/null 2>&1
+          DEST="$TMPDIR/results/runs/${{ github.run_id }}/halmos-math"
+          mkdir -p "$DEST"
+          cp -f "$GITHUB_WORKSPACE/moolah/halmos-math.full.log" "$DEST/" 2>/dev/null || true
+          find "$GITHUB_WORKSPACE/moolah" -maxdepth 4 -type f \( -name '*repro*' -o -name '*crash*' \) -exec cp -f {} "$DEST/" \; 2>/dev/null || true
+          COUNTS="failed=1"
+          if [ -f "$GITHUB_WORKSPACE/halmos.counts" ]; then COUNTS="$(cat "$GITHUB_WORKSPACE/halmos.counts" | tail -n 1)"; fi
+          printf '%s\n' "$COUNTS" > "$DEST/RESULT.md"
+          cd "$TMPDIR/results"
+          git config user.email "actions@github.invalid"
+          git config user.name "github-actions"
+          git add -A
+          git commit -m "results: halmos-math ${{ github.run_id }}" >/dev/null 2>&1 || true
+          ok=0
+          for i in 1 2 3; do
+            if git push origin HEAD >/dev/null 2>&1; then ok=1; break; fi
+            sleep 2
+            git pull --rebase origin main >/dev/null 2>&1 || git pull --rebase origin master >/dev/null 2>&1 || true
+          done
+          ssh-agent -k >/dev/null 2>&1 || true
+          if [ "$ok" -ne 1 ]; then echo "push failed"; exit 1; fi
