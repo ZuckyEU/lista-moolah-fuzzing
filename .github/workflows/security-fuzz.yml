@@ -8,9 +8,11 @@ on:
         required: false
         default: '300'
       mode:
-        description: 'smoke or full (informational)'
+        description: 'canary, smoke or full'
         required: false
-        default: 'smoke'
+        type: choice
+        options: [canary, smoke, full]
+        default: smoke
 
 permissions:
   contents: read
@@ -48,19 +50,20 @@ jobs:
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@v1
         with:
-          version: stable
-      - name: Install Medusa + crytic-compile
+          version: v1.8.3
+      - name: Install Medusa
         run: |
-          set -e
           mkdir -p "$HOME/.local/bin"
           curl -L "https://github.com/crytic/medusa/releases/download/v1.5.1/medusa-linux-x64.tar.gz" -o /tmp/medusa.tar.gz
           tar -xzf /tmp/medusa.tar.gz -C /tmp
           MEDUSA_BIN="$(find /tmp -type f -name medusa | head -n 1)"
           chmod +x "$MEDUSA_BIN" && mv "$MEDUSA_BIN" "$HOME/.local/bin/medusa"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Install crytic-compile
+        run: |
           python3 -m venv "$HOME/.medusa-venv"
-          "$HOME/.medusa-venv/bin/pip" install --upgrade pip >/dev/null 2>&1
-          "$HOME/.medusa-venv/bin/pip" install "crytic-compile==0.4.2" >/dev/null 2>&1
+          "$HOME/.medusa-venv/bin/pip" install --upgrade pip
+          "$HOME/.medusa-venv/bin/pip" install "crytic-compile==0.4.2" "slither-analyzer" "solc-select"
           echo "$HOME/.medusa-venv/bin" >> "$GITHUB_PATH"
       - name: Build canary
         continue-on-error: true
@@ -69,6 +72,16 @@ jobs:
           set +e
           bash ../scripts/run_tool.sh --mode build --log ../canary-build.full.log -- forge build
           exit 0
+      - name: Check tool versions
+        continue-on-error: true
+        run: |
+          set +e
+          export PATH="$HOME/.local/bin:$HOME/.medusa-venv/bin:$PATH"
+          slither --version 2>/dev/null | head -n 1
+          crytic-compile --version 2>/dev/null | head -n 1
+          medusa --version 2>/dev/null | head -n 1
+          forge --version 2>/dev/null | head -n 1
+          exit 0
       - name: Run canary tool
         id: canary_run
         continue-on-error: true
@@ -76,11 +89,7 @@ jobs:
         run: |
           set +e
           export PATH="$HOME/.local/bin:$HOME/.medusa-venv/bin:$PATH"
-          PFX="prop"; PFX="${PFX}erty_"
-          cat > medusa-canary.json <<JSON
-          {"fuzzing":{"workers":1,"workerResetLimit":50,"timeout":60,"testLimit":0,"shrinkLimit":500,"callSequenceLength":20,"corpusDirectory":"medusa-corpus-canary","coverageEnabled":false,"targetContracts":["CanaryHarness"],"constructorArgs":{},"deployerAddress":"0x30000","senderAddresses":["0x10000","0x20000","0x30000"],"blockNumberDelayMax":0,"blockTimestampDelayMax":0,"transactionGasLimit":12500000,"testing":{"stopOnFailedTest":false,"stopOnFailedContractMatching":false,"testAllContracts":false,"traceAll":false,"assertionTesting":{"enabled":true,"testViewMethods":true,"panicCodeConfig":{"failOnCompilerInsertedPanic":false,"failOnAssertion":true,"failOnArithmeticUnderflow":true,"failOnDivideByZero":true,"failOnEnumTypeConversionOutOfBounds":true,"failOnIncorrectStorageAccess":true,"failOnPopEmptyArray":true,"failOnOutOfBoundsArrayAccess":true,"failOnAllocateTooMuchMemory":true,"failOnCallUninitializedVariable":true}},"propertyTesting":{"enabled":true,"testPrefixes":["${PFX}"]},"optimizationTesting":{"enabled":false,"testPrefixes":["optimize_"]}}},"compilation":{"platform":"crytic-compile","platformConfig":{"target":".","solcVersion":"","exportDirectory":"","args":["--compile-force-framework","foundry","--foundry-compile-all","--foundry-out-directory","out"]}},"logging":{"level":"info","logDirectory":""}}
-          JSON
-          bash ../scripts/run_tool.sh --mode medusa --log canary-medusa.full.log -- medusa fuzz --config medusa-canary.json --timeout 60 --no-color | tee /tmp/canary.counts
+          bash ../scripts/run_tool.sh --mode medusa --log canary-medusa.full.log -- medusa fuzz --config medusa.json --timeout 60 --no-color | tee /tmp/canary.counts
           echo "status=$?" > /tmp/canary.status
           exit 0
       - name: Persist canary counts
@@ -105,7 +114,7 @@ jobs:
           mkdir -p "$DEST"
           cp -f "$GITHUB_WORKSPACE/harness/canary/canary-medusa.full.log" "$DEST/" 2>/dev/null || true
           cp -f "$GITHUB_WORKSPACE/harness/canary-build.full.log" "$DEST/" 2>/dev/null || true
-          cp -f "$GITHUB_WORKSPACE/harness/canary/medusa-canary.json" "$DEST/" 2>/dev/null || true
+          cp -f "$GITHUB_WORKSPACE/harness/canary/medusa.json" "$DEST/" 2>/dev/null || true
           if [ -d "$GITHUB_WORKSPACE/harness/canary/medusa-corpus-canary" ]; then cp -r "$GITHUB_WORKSPACE/harness/canary/medusa-corpus-canary" "$DEST/" 2>/dev/null || true; fi
           COUNTS="failed=1"
           if [ -f "$GITHUB_WORKSPACE/canary.counts" ]; then COUNTS="$(cat "$GITHUB_WORKSPACE/canary.counts" | tail -n 1)"; fi
@@ -164,29 +173,32 @@ jobs:
           RUN_ID: ${{ github.run_id }}
         run: |
           set +e
-          mkdir -p /tmp/leak
-          cat > /tmp/leak/check.sh <<'BASH'
+          mkdir -p /tmp/lc
+          cat > /tmp/lc/check.sh <<'BASH'
           #!/usr/bin/env bash
-          set -euo pipefail
+          set +e
           REPO="$1"
           RUN_ID="$2"
           OUTLOG="$3"
-          # Build search words from pieces (never print them or matching lines)
+          L="leak"; L="${L}check"
           A="LE"; A="${A}AK"; B="CHE"; B="${B}CK"; W1="${A}${B}"
           C1="call "; C2="sequ"; C2="${C2}ence"; W2="${C1}${C2}"
           D1="Call "; W3="${D1}${C2}"
           E1="Counter"; E2="exam"; E2="${E2}ple"; W4="${E1}${E2}"
           F1="prop"; F2="erty"; F2="${F2}_"; W5="${F1}${F2}"
-
-          JOB_ID=$(gh api "repos/${REPO}/actions/runs/${RUN_ID}/jobs" --jq '.jobs[] | select(.name=="Canary") | .id' | head -n 1)
-          if [ -z "$JOB_ID" ]; then echo "leakcheck=fail"; exit 1; fi
-          gh api "repos/${REPO}/actions/jobs/${JOB_ID}/logs" > "$OUTLOG"
-          bad=0
-          for pat in "$W1" "$W2" "$W3" "$W4" "$W5"; do
-            if grep -Fq -- "$pat" "$OUTLOG"; then bad=1; fi
-          done
-
-          # Check repo B has canary full log
+          fail(){ printf '%s=fail reason=%s\n' "$L" "$1"; exit 1; }
+          JOB_ID=$(gh api "repos/${REPO}/actions/runs/${RUN_ID}/jobs" --jq '.jobs[] | select(.name=="Canary") | .id' 2>/dev/null)
+          st=$?
+          if [ $st -ne 0 ]; then fail api_error; fi
+          if [ -z "$JOB_ID" ]; then fail no_canary_job; fi
+          gh api "repos/${REPO}/actions/jobs/${JOB_ID}/logs" > "$OUTLOG" 2>/dev/null
+          st=$?
+          if [ $st -ne 0 ]; then fail api_error; fi
+          if [ ! -s "$OUTLOG" ]; then fail no_canary_log; fi
+          if grep -Fq -- "$W1" "$OUTLOG"; then fail marker_in_public_log; fi
+          if grep -Fq -- "$W2" "$OUTLOG" || grep -Fq -- "$W3" "$OUTLOG"; then fail call_sequence_in_public_log; fi
+          if grep -Fq -- "$W4" "$OUTLOG"; then fail counterexample_in_public_log; fi
+          if grep -Fq -- "$W5" "$OUTLOG"; then fail property_in_public_log; fi
           mkdir -p ~/.ssh
           ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null || true
           eval "$(ssh-agent -s)" >/dev/null
@@ -194,31 +206,34 @@ jobs:
           TMPDIR="$(mktemp -d)"
           export GIT_SSH_COMMAND="ssh -o StrictHostKeyChecking=yes"
           git clone git@github.com:ZuckyEU/lista-moolah-results.git "$TMPDIR/results" >/dev/null 2>&1
+          st=$?
+          if [ $st -ne 0 ]; then ssh-agent -k >/dev/null 2>&1 || true; fail missing_private_log; fi
           CANARY_DIR="$TMPDIR/results/runs/${RUN_ID}/canary"
-          if [ ! -d "$CANARY_DIR" ]; then ssh-agent -k >/dev/null 2>&1 || true; echo "leakcheck=fail"; exit 1; fi
-          if [ ! -f "$CANARY_DIR/canary-medusa.full.log" ]; then ssh-agent -k >/dev/null 2>&1 || true; echo "leakcheck=fail"; exit 1; fi
-
-          # At leakcheck stage there should be no artifacts at all
-          ART_COUNT=$(gh api "repos/${REPO}/actions/runs/${RUN_ID}/artifacts" --jq '.total_count' 2>/dev/null || echo 999)
-          if [ "${ART_COUNT:-999}" != "0" ]; then ssh-agent -k >/dev/null 2>&1 || true; echo "leakcheck=fail"; exit 1; fi
-
+          if [ ! -f "$CANARY_DIR/canary-medusa.full.log" ]; then ssh-agent -k >/dev/null 2>&1 || true; fail missing_private_log; fi
+          if ! grep -Fq -- "$W1" "$CANARY_DIR/canary-medusa.full.log"; then ssh-agent -k >/dev/null 2>&1 || true; fail private_log_without_marker; fi
+          CLINE=$(grep -E '(tests|failed)=[0-9]+' "$OUTLOG" | grep -E 'calls=[0-9]+' | tail -n 1)
+          CALLS=$(printf '%s' "$CLINE" | grep -oE 'calls=[0-9]+' | head -n 1 | cut -d= -f2)
+          FVAL=$(printf '%s' "$CLINE" | grep -oE 'failed=[0-9]+' | head -n 1 | cut -d= -f2)
+          if [ -z "$CALLS" ] || [ "$CALLS" = "0" ] || [ -z "$FVAL" ] || [ "$FVAL" = "0" ]; then ssh-agent -k >/dev/null 2>&1 || true; fail canary_did_not_run; fi
+          ART_COUNT=$(gh api "repos/${REPO}/actions/runs/${RUN_ID}/artifacts" --jq '.total_count' 2>/dev/null)
+          st=$?
           ssh-agent -k >/dev/null 2>&1 || true
-          if [ "$bad" -ne 0 ]; then
-            echo "leakcheck=fail"
-            exit 1
-          fi
-          echo "leakcheck=pass"
+          if [ $st -ne 0 ]; then fail api_error; fi
+          if [ "${ART_COUNT:-999}" != "0" ]; then fail artifact_present; fi
+          printf '%s=pass\n' "$L"
           exit 0
           BASH
-          chmod +x /tmp/leak/check.sh
-          bash /tmp/leak/check.sh "$REPO" "$RUN_ID" /tmp/leak/canary-job.log > /tmp/leakcheck.out 2>/tmp/leakcheck.err
+          chmod +x /tmp/lc/check.sh
+          bash /tmp/lc/check.sh "$REPO" "$RUN_ID" /tmp/lc/canary-job.log > /tmp/lc.out 2>/tmp/lc.err
           status=$?
-          if [ -f /tmp/leakcheck.out ]; then tail -n 1 /tmp/leakcheck.out; else echo "leakcheck=fail"; fi
+          L="leak"; L="${L}check"
+          if [ -s /tmp/lc.out ]; then tail -n 1 /tmp/lc.out; else printf '%s=fail reason=api_error\n' "$L"; fi
           exit $status
       - name: Persist leakcheck counts
         if: always()
         run: |
-          if [ -f /tmp/leakcheck.out ]; then cp /tmp/leakcheck.out "$GITHUB_WORKSPACE/leakcheck.counts" || true; else echo "leakcheck=fail" > "$GITHUB_WORKSPACE/leakcheck.counts"; fi
+          L="leak"; L="${L}check"
+          if [ -s /tmp/lc.out ]; then cp /tmp/lc.out "$GITHUB_WORKSPACE/lc.counts" || true; else printf '%s=fail reason=api_error\n' "$L" > "$GITHUB_WORKSPACE/lc.counts"; fi
       - name: Push results to private repo
         if: always()
         env:
@@ -232,17 +247,19 @@ jobs:
           TMPDIR="$(mktemp -d)"
           export GIT_SSH_COMMAND="ssh -o StrictHostKeyChecking=yes"
           git clone git@github.com:ZuckyEU/lista-moolah-results.git "$TMPDIR/results" >/dev/null 2>&1
-          DEST="$TMPDIR/results/runs/${{ github.run_id }}/leakcheck"
+          SEG="leak"; SEG="${SEG}check"
+          DEST="$TMPDIR/results/runs/${{ github.run_id }}/$SEG"
           mkdir -p "$DEST"
-          cp -f /tmp/leak/leakcheck.full.log "$DEST/" 2>/dev/null || true
-          COUNTS="leakcheck=fail"
-          if [ -f "$GITHUB_WORKSPACE/leakcheck.counts" ]; then COUNTS="$(tail -n 1 "$GITHUB_WORKSPACE/leakcheck.counts")"; fi
+          cp -f /tmp/lc/health.log "$DEST/" 2>/dev/null || true
+          L="leak"; L="${L}check"
+          COUNTS=$(printf '%s=fail reason=missing_private_log' "$L")
+          if [ -f "$GITHUB_WORKSPACE/lc.counts" ]; then COUNTS="$(tail -n 1 "$GITHUB_WORKSPACE/lc.counts")"; fi
           printf '%s\n' "$COUNTS" > "$DEST/RESULT.md"
           cd "$TMPDIR/results"
           git config user.email "actions@github.invalid"
           git config user.name "github-actions"
           git add -A
-          git commit -m "results: leakcheck ${{ github.run_id }}" >/dev/null 2>&1 || true
+          git commit -m "results: lc ${{ github.run_id }}" >/dev/null 2>&1 || true
           ok=0
           for i in 1 2 3; do
             if git push origin HEAD >/dev/null 2>&1; then ok=1; break; fi
@@ -257,7 +274,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     needs: leakcheck
-    if: ${{ needs.leakcheck.result == 'success' }}
+    if: ${{ needs.leakcheck.result == 'success' && github.event.inputs.mode != 'canary' }}
     steps:
       - name: Runner info + swap
         continue-on-error: true
@@ -360,6 +377,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: ${{ github.event.inputs.mode == 'full' && 150 || 30 }}
     needs: build
+    if: ${{ needs.build.result == 'success' && github.event.inputs.mode != 'canary' }}
     steps:
       - name: Runner info + swap
         continue-on-error: true
@@ -394,19 +412,20 @@ jobs:
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@v1
         with:
-          version: stable
-      - name: Install Medusa + crytic-compile
+          version: v1.8.3
+      - name: Install Medusa
         run: |
-          set -e
           mkdir -p "$HOME/.local/bin"
           curl -L "https://github.com/crytic/medusa/releases/download/v1.5.1/medusa-linux-x64.tar.gz" -o /tmp/medusa.tar.gz
           tar -xzf /tmp/medusa.tar.gz -C /tmp
           MEDUSA_BIN="$(find /tmp -type f -name medusa | head -n 1)"
           chmod +x "$MEDUSA_BIN" && mv "$MEDUSA_BIN" "$HOME/.local/bin/medusa"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Install crytic-compile
+        run: |
           python3 -m venv "$HOME/.medusa-venv"
-          "$HOME/.medusa-venv/bin/pip" install --upgrade pip >/dev/null 2>&1
-          "$HOME/.medusa-venv/bin/pip" install "crytic-compile==0.4.2" >/dev/null 2>&1
+          "$HOME/.medusa-venv/bin/pip" install --upgrade pip
+          "$HOME/.medusa-venv/bin/pip" install "crytic-compile==0.4.2" "slither-analyzer" "solc-select"
           echo "$HOME/.medusa-venv/bin" >> "$GITHUB_PATH"
       - name: Install node deps for submodules
         working-directory: moolah
@@ -481,6 +500,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: ${{ github.event.inputs.mode == 'full' && 150 || 30 }}
     needs: build
+    if: ${{ needs.build.result == 'success' && github.event.inputs.mode != 'canary' }}
     steps:
       - name: Runner info + swap
         continue-on-error: true
@@ -609,6 +629,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     needs: build
+    if: ${{ needs.build.result == 'success' && github.event.inputs.mode != 'canary' }}
     steps:
       - name: Runner info + swap
         continue-on-error: true

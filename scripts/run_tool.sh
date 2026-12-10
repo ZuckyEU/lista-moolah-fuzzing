@@ -133,7 +133,7 @@ fi
 
 # Hard rule: if failed>0 print only failed=N
 if [ "${FAILED:-0}" -gt 0 ]; then
-  echo "failed=$FAILED"
+  echo "failed=$FAILED calls=$CALLS"
   # Tool ran and produced a summary (e.g. a canary failing property is expected).
   # Exit 0 when the tool actually ran; exit non-zero only if it could not start.
   if [ "$HAS_SUMMARY" = "yes" ]; then
