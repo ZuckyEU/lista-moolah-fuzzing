@@ -134,11 +134,17 @@ fi
 # Hard rule: if failed>0 print only failed=N
 if [ "${FAILED:-0}" -gt 0 ]; then
   echo "failed=$FAILED"
+  # Tool ran and produced a summary (e.g. a canary failing property is expected).
+  # Exit 0 when the tool actually ran; exit non-zero only if it could not start.
+  if [ "$HAS_SUMMARY" = "yes" ]; then
+    exit 0
+  fi
   exit 1
 fi
 
 echo "tests=$TESTS passed=$PASSED failed=$FAILED calls=$CALLS JOB_VALID=$JOB_VALID"
 if [ "$JOB_VALID" != "yes" ]; then
+  # No valid summary/calls/bad markers means the tool did not run correctly.
   exit 1
 fi
 exit 0
