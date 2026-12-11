@@ -120,31 +120,32 @@ for pat in 'AesonException' 'not found in PATH' 'Error in $' 'invalid address' '
   if grep -Fq -- "$pat" "$LOG"; then BAD=yes; break; fi
 done
 
+CRASH=no
+if grep -Eq 'panic:|SIGSEGV|segmentation violation' "$LOG" 2>/dev/null; then
+  CRASH=yes
+fi
+
 JOB_VALID=no
-if [ "$HAS_SUMMARY" = "yes" ] && [ "${CALLS:-0}" -gt 0 ] && [ "$BAD" = "no" ]; then
+if [ "$HAS_SUMMARY" = "yes" ] && [ "${CALLS:-0}" -gt 0 ] && [ "$BAD" = "no" ] && [ "$CRASH" = "no" ]; then
   JOB_VALID=yes
 fi
 
-# If the command itself failed badly and we have no summary, mark invalid
-if [ "$CMD_STATUS" -ne 0 ] && [ "$HAS_SUMMARY" = "no" ]; then
-  JOB_VALID=no
-  FAILED=1
+# No valid summary / crash => never emit misleading counts.
+if [ "$HAS_SUMMARY" = "no" ] || [ "$CRASH" = "yes" ]; then
+  echo "JOB_VALID=no reason=no_summary"
+  exit 1
 fi
 
 # Hard rule: if failed>0 print only failed=N
 if [ "${FAILED:-0}" -gt 0 ]; then
   echo "failed=$FAILED calls=$CALLS"
-  # Tool ran and produced a summary (e.g. a canary failing property is expected).
-  # Exit 0 when the tool actually ran; exit non-zero only if it could not start.
-  if [ "$HAS_SUMMARY" = "yes" ]; then
-    exit 0
-  fi
-  exit 1
+  # Tool ran and produced a real summary.
+  exit 0
 fi
 
 echo "tests=$TESTS passed=$PASSED failed=$FAILED calls=$CALLS JOB_VALID=$JOB_VALID"
 if [ "$JOB_VALID" != "yes" ]; then
-  # No valid summary/calls/bad markers means the tool did not run correctly.
+  echo "JOB_VALID=no reason=no_summary"
   exit 1
 fi
 exit 0

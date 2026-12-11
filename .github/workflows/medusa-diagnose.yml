@@ -1,0 +1,171 @@
+name: Medusa diagnose
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diagnose:
+    name: ${{ matrix.runner }} / ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-22.04, ubuntu-24.04]
+        target: [canary-bare, canary-real, lido-control]
+    steps:
+      - name: Runner info
+        continue-on-error: true
+        run: |
+          set +e
+          echo "nproc=$(nproc)"
+          free -m
+          df -h
+          echo "runner=${RUNNER_NAME:-unknown}"
+          exit 0
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+      - name: Checkout lidofinance/lend-irm
+        if: ${{ matrix.target == 'lido-control' }}
+        uses: actions/checkout@v4
+        with:
+          repository: lidofinance/lend-irm
+          path: lend-irm
+          submodules: recursive
+      - name: Checkout lido harness repo
+        if: ${{ matrix.target == 'lido-control' }}
+        run: |
+          set -e
+          git clone --depth 1 https://github.com/ZuckyEU/lido-lend-medusa-fuzzing.git lido-harness
+      - name: Install Foundry
+        uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.8.3
+      - name: Install Medusa
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -L "https://github.com/crytic/medusa/releases/download/v1.5.1/medusa-linux-x64.tar.gz" -o /tmp/medusa.tar.gz
+          tar -xzf /tmp/medusa.tar.gz -C /tmp
+          MEDUSA_BIN="$(find /tmp -type f -name medusa | head -n 1)"
+          chmod +x "$MEDUSA_BIN" && mv "$MEDUSA_BIN" "$HOME/.local/bin/medusa"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Install crytic-compile
+        run: |
+          python3 -m venv "$HOME/.medusa-venv"
+          "$HOME/.medusa-venv/bin/pip" install --upgrade pip >/dev/null 2>&1
+          "$HOME/.medusa-venv/bin/pip" install "crytic-compile==0.4.2" "slither-analyzer" "solc-select" >/dev/null 2>&1
+          echo "$HOME/.medusa-venv/bin" >> "$GITHUB_PATH"
+      - name: Version strings
+        run: |
+          set +e
+          export PATH="$HOME/.local/bin:$HOME/.medusa-venv/bin:$PATH"
+          for cmd in "forge --version" "medusa --version" "slither --version" "crytic-compile --version"; do
+            out=$(eval "$cmd" 2>&1 | head -n 1)
+            if [ -z "$out" ]; then echo "no-output"; else echo "$out"; fi
+          done
+          exit 0
+      - name: Prepare target
+        run: |
+          set -e
+          if [ "${{ matrix.target }}" = "canary-bare" ]; then
+            mkdir -p work
+            cp -r harness/canary/* work/
+          elif [ "${{ matrix.target }}" = "canary-real" ]; then
+            mkdir -p work
+            cp -r harness/canary-real/* work/
+          elif [ "${{ matrix.target }}" = "lido-control" ]; then
+            mkdir -p lend-irm/test/medusa
+            cp lido-harness/medusa-lend-irm.json lend-irm/medusa.json
+            cp lido-harness/test/medusa/LendIrmMedusa.sol lend-irm/test/medusa/LendIrmMedusa.sol
+          fi
+      - name: Build target
+        continue-on-error: true
+        run: |
+          set +e
+          export PATH="$HOME/.local/bin:$HOME/.medusa-venv/bin:$PATH"
+          if [ "${{ matrix.target }}" = "lido-control" ]; then
+            cd lend-irm
+            forge build test/medusa/LendIrmMedusa.sol --build-info --force >/tmp/build.log 2>&1
+            echo "build_exit=$?" > /tmp/build.status
+            python3 -c "import json,pathlib; infos=sorted(pathlib.Path('out/build-info').glob('*.json'), key=lambda p: p.stat().st_mtime, reverse=True); infos and infos[0].with_name(infos[0].stem+'.output.json').write_text(json.dumps(json.loads(infos[0].read_text())['output']))" >/dev/null 2>&1 || true
+          else
+            cd work
+            forge build >/tmp/build.log 2>&1
+            echo "build_exit=$?" > /tmp/build.status
+          fi
+          exit 0
+      - name: Run medusa
+        id: run_medusa
+        continue-on-error: true
+        run: |
+          set +e
+          export PATH="$HOME/.local/bin:$HOME/.medusa-venv/bin:$PATH"
+          if [ "${{ matrix.target }}" = "lido-control" ]; then
+            cd lend-irm
+            medusa fuzz --config medusa.json --timeout 60 --no-color > /tmp/medusa.full.log 2>&1
+            echo $? > /tmp/medusa.exit
+          else
+            cd work
+            medusa fuzz --config medusa.json --timeout 60 --no-color > /tmp/medusa.full.log 2>&1
+            echo $? > /tmp/medusa.exit
+          fi
+          exit 0
+      - name: Summarize and push
+        if: always()
+        env:
+          RESULTS_DEPLOY_KEY: ${{ secrets.RESULTS_DEPLOY_KEY }}
+          RUNNER_NAME: ${{ matrix.runner }}
+          TARGET_NAME: ${{ matrix.target }}
+        run: |
+          set +e
+          LOG=/tmp/medusa.full.log
+          EXIT_CODE=$(cat /tmp/medusa.exit 2>/dev/null || echo 999)
+          PANIC=no
+          if [ -f "$LOG" ] && grep -Eq 'panic:|SIGSEGV' "$LOG"; then PANIC=yes; fi
+          TESTS=0; FAILED=0; CALLS=0
+          if [ -f "$LOG" ]; then
+            line=$(grep -E '[0-9]+ tests? passed' "$LOG" | tail -n 1 || true)
+            if [ -n "$line" ]; then
+              PASSED=$(echo "$line" | grep -oE '[0-9]+ tests? passed' | head -n1 | grep -oE '[0-9]+' || echo 0)
+              FAILED=$(echo "$line" | grep -oE '[0-9]+ (tests? )?failed' | head -n1 | grep -oE '[0-9]+' || echo 0)
+              TESTS=$((PASSED + FAILED))
+            fi
+            c=$(grep -oiE 'total calls[^0-9]*[0-9]+' "$LOG" | tail -n 1 | grep -oE '[0-9]+' | tail -n 1 || true)
+            if [ -z "$c" ]; then c=$(grep -oiE 'calls:[[:space:]]*[0-9]+' "$LOG" | tail -n 1 | grep -oE '[0-9]+' | tail -n 1 || true); fi
+            if [ -n "$c" ]; then CALLS="$c"; fi
+          fi
+          VARIANT="${RUNNER_NAME}_${TARGET_NAME}"
+          # push to repo B
+          mkdir -p ~/.ssh
+          ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null || true
+          eval "$(ssh-agent -s)" >/dev/null
+          printf '%s\n' "$RESULTS_DEPLOY_KEY" | ssh-add - >/dev/null 2>&1
+          TMPDIR="$(mktemp -d)"
+          export GIT_SSH_COMMAND="ssh -o StrictHostKeyChecking=yes"
+          git clone git@github.com:ZuckyEU/lista-moolah-results.git "$TMPDIR/results" >/dev/null 2>&1
+          DEST="$TMPDIR/results/diag/${{ github.run_id }}/${VARIANT}"
+          mkdir -p "$DEST"
+          cp -f /tmp/medusa.full.log "$DEST/" 2>/dev/null || true
+          cp -f /tmp/build.log "$DEST/" 2>/dev/null || true
+          cp -f /tmp/build.status "$DEST/" 2>/dev/null || true
+          printf 'variant=%s/%s medusa_exit=%s panic=%s calls=%s tests=%s failed=%s\n' "$RUNNER_NAME" "$TARGET_NAME" "$EXIT_CODE" "$PANIC" "$CALLS" "$TESTS" "$FAILED" > "$DEST/summary.txt"
+          cd "$TMPDIR/results"
+          git config user.email "actions@github.invalid"
+          git config user.name "github-actions"
+          git add -A
+          git commit -m "diag: ${{ github.run_id }} ${VARIANT}" >/dev/null 2>&1 || true
+          ok=0
+          for i in 1 2 3; do
+            if git push origin HEAD >/dev/null 2>&1; then ok=1; break; fi
+            sleep 2
+            git pull --rebase origin main >/dev/null 2>&1 || git pull --rebase origin master >/dev/null 2>&1 || true
+          done
+          ssh-agent -k >/dev/null 2>&1 || true
+          # console: ONLY the one summary line
+          printf 'variant=%s/%s medusa_exit=%s panic=%s calls=%s tests=%s failed=%s\n' "$RUNNER_NAME" "$TARGET_NAME" "$EXIT_CODE" "$PANIC" "$CALLS" "$TESTS" "$FAILED"
+          if [ "$ok" -ne 1 ]; then exit 1; fi
+          exit 0
