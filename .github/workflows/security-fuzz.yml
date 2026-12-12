@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Run mode (canary, smoke, full, tools)"
+        description: "Run mode (canary, smoke, full, tools, controls)"
         required: false
         default: "tools"
         type: choice
@@ -13,6 +13,7 @@ on:
           - smoke
           - full
           - tools
+          - controls
       fuzz_seconds:
         description: "Fuzz seconds for smoke/full medusa/echidna"
         required: false
@@ -428,7 +429,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     needs: leakcheck
-    if: ${{ needs.leakcheck.result == 'success' && github.event.inputs.mode == 'tools' }}
+    if: ${{ needs.leakcheck.result == 'success' && (github.event.inputs.mode == 'tools' || github.event.inputs.mode == 'controls') }}
     steps:
       - name: Runner info
         run: |
@@ -490,7 +491,6 @@ jobs:
           corpusDir: echidna-corpus
           coverage: true
           cryticArgs: ["--foundry-out-directory","out","--ignore-compile"]
-          filterBlacklist: false
           YAML
       - name: Build target
         working-directory: lend
@@ -549,7 +549,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     needs: leakcheck
-    if: ${{ needs.leakcheck.result == 'success' && github.event.inputs.mode == 'tools' }}
+    if: ${{ needs.leakcheck.result == 'success' && (github.event.inputs.mode == 'tools' || github.event.inputs.mode == 'controls') }}
     steps:
       - name: Runner info
         run: |
@@ -589,8 +589,12 @@ jobs:
         run: |
           python3 -m venv "$HOME/.halmos-venv"
           "$HOME/.halmos-venv/bin/pip" install --upgrade pip >/dev/null 2>&1
-          "$HOME/.halmos-venv/bin/pip" install halmos >/dev/null 2>&1
+          "$HOME/.halmos-venv/bin/pip" install 'halmos==0.2.6' >/dev/null 2>&1
           echo "$HOME/.halmos-venv/bin" >> "$GITHUB_PATH"
+      - name: Halmos version
+        run: |
+          export PATH="$HOME/.halmos-venv/bin:$PATH"
+          halmos --version 2>&1 | head -n 1 || true
       - name: Overlay Halmos test
         working-directory: lend-irm
         run: |
@@ -838,7 +842,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     needs: leakcheck
-    if: ${{ needs.leakcheck.result == 'success' && github.event.inputs.mode == 'tools' }}
+    if: ${{ needs.leakcheck.result == 'success' && (github.event.inputs.mode == 'tools' || github.event.inputs.mode == 'controls') }}
     permissions:
       contents: read
       models: read
@@ -858,7 +862,7 @@ jobs:
           import json, os, urllib.request, urllib.error
 
           token = os.environ.get('GH_MODELS_TOKEN','')
-          headers = {
+          base_headers = {
               'Accept': 'application/vnd.github+json',
               'Authorization': f'Bearer {token}',
               'X-GitHub-Api-Version': '2022-11-28',
@@ -868,87 +872,120 @@ jobs:
           def safe_print(msg):
               print(msg, flush=True)
 
-          def main():
-              # 1) catalog
+          def trunc(s, n=300):
+              s = s if isinstance(s, str) else str(s)
+              return s[:n].replace('\n',' ').replace('\r',' ')
+
+          def do_get(url):
+              req = urllib.request.Request(url, headers=base_headers, method='GET')
               try:
-                  req = urllib.request.Request('https://models.github.ai/catalog/models', headers=headers)
                   with urllib.request.urlopen(req, timeout=30) as r:
-                      status = r.status
                       body = r.read().decode('utf-8', errors='replace')
-                  data = json.loads(body)
-                  models = data if isinstance(data, list) else data.get('models') or data.get('data') or []
-                  ids = []
-                  for m in models[:15]:
-                      mid = m.get('id') or m.get('name') or ''
-                      limit = None
-                      for k in ['max_input_tokens','maxInputTokens','input_token_limit','context_window','contextWindow','limits']:
-                          if k in m and m[k] is not None:
-                              limit = m[k]
-                              break
-                      if isinstance(limit, dict):
-                          limit = limit.get('max_input_tokens') or limit.get('input') or limit
-                      if mid:
-                          ids.append((mid, limit))
-                  safe_print(f"catalog_status={status}")
-                  safe_print(f"catalog_models={len(models)}")
-                  for mid, limit in ids:
-                      if limit is None:
-                          safe_print(f"model_id={mid}")
-                      else:
-                          safe_print(f"model_id={mid} max_input={limit}")
+                      return r.status, dict(r.headers.items()), body
+              except urllib.error.HTTPError as e:
+                  body = e.read().decode('utf-8', errors='replace') if hasattr(e,'read') else ''
+                  return e.code, dict(e.headers.items()) if e.headers else {}, body
+              except Exception as e:
+                  return 0, {}, str(e)
+
+          def do_post(url, payload):
+              req = urllib.request.Request(
+                  url,
+                  data=json.dumps(payload).encode('utf-8'),
+                  headers={**base_headers, 'Content-Type': 'application/json'},
+                  method='POST'
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as r:
+                      body = r.read().decode('utf-8', errors='replace')
+                      return r.status, dict(r.headers.items()), body
+              except urllib.error.HTTPError as e:
+                  body = e.read().decode('utf-8', errors='replace') if hasattr(e,'read') else ''
+                  return e.code, dict(e.headers.items()) if e.headers else {}, body
+              except Exception as e:
+                  return 0, {}, str(e)
+
+          def print_rate_headers(hdrs):
+              for k,v in hdrs.items():
+                  lk = k.lower()
+                  if lk.startswith('x-ratelimit') or lk.startswith('x-ms-region'):
+                      safe_print(f"header {k}: {v}")
+
+          def is_valid_completion(body):
+              try:
+                  j = json.loads(body)
               except Exception:
-                  safe_print("catalog_status=error")
-                  safe_print("catalog_models=0")
+                  return False
+              if not isinstance(j, dict):
+                  return False
+              choices = j.get('choices')
+              if not isinstance(choices, list) or not choices:
+                  return False
+              msg = choices[0].get('message') if isinstance(choices[0], dict) else None
+              if not isinstance(msg, dict):
+                  return False
+              return 'content' in msg
 
-              # 2) chat completion
-              def do_chat(model_id):
-                  payload = {
-                      'model': model_id,
-                      'messages': [{'role':'user','content':'Reply with exactly: OK'}],
-                      'max_tokens': 5,
-                      'temperature': 0
-                  }
-                  req = urllib.request.Request(
-                      'https://models.github.ai/inference/chat/completions',
-                      data=json.dumps(payload).encode('utf-8'),
-                      headers={**headers, 'Content-Type': 'application/json'},
-                      method='POST'
-                  )
+          def main():
+              # (a) catalog
+              st, hdrs, body = do_get('https://models.github.ai/catalog/models')
+              safe_print(f"catalog_http_status={st}")
+              print_rate_headers(hdrs)
+              if st != 200:
+                  safe_print(f"catalog_body={trunc(body)}")
+              else:
+                  # print ids/limits (safe)
                   try:
-                      with urllib.request.urlopen(req, timeout=60) as r:
-                          status = r.status
-                          ct = r.headers.get('content-type','')
-                          rl = {k:v for k,v in r.headers.items() if k.lower().startswith('x-ratelimit')}
-                          body = r.read().decode('utf-8', errors='replace')
-                  except urllib.error.HTTPError as e:
-                      status = e.code
-                      ct = e.headers.get('content-type','') if e.headers else ''
-                      rl = {k:v for k,v in (e.headers.items() if e.headers else []) if k.lower().startswith('x-ratelimit')}
-                      body = e.read().decode('utf-8', errors='replace') if hasattr(e,'read') else ''
+                      data = json.loads(body)
+                      models = data if isinstance(data, list) else data.get('models') or data.get('data') or []
+                      safe_print(f"catalog_models={len(models)}")
+                      for m in models[:15]:
+                          mid = m.get('id') or m.get('name') or ''
+                          limit = None
+                          for k in ['max_input_tokens','maxInputTokens','input_token_limit','context_window','contextWindow','limits']:
+                              if k in m and m[k] is not None:
+                                  limit = m[k]
+                                  break
+                          if isinstance(limit, dict):
+                              limit = limit.get('max_input_tokens') or limit.get('input') or limit
+                          if mid:
+                              if limit is None:
+                                  safe_print(f"model_id={mid}")
+                              else:
+                                  safe_print(f"model_id={mid} max_input={limit}")
                   except Exception:
-                      return None
-                  valid = 'no'
-                  try:
-                      j = json.loads(body)
-                      if isinstance(j, dict) and ('choices' in j or 'error' in j):
-                          valid = 'yes'
-                  except Exception:
-                      valid = 'no'
-                  return {'model': model_id, 'status': status, 'content_type': ct, 'valid_openai_json': valid, 'rate_limits': rl}
+                      safe_print("catalog_models=0")
 
-              res = do_chat('openai/gpt-4.1')
-              if res is None or (isinstance(res.get('status'), int) and res['status'] >= 400):
-                  res2 = do_chat('openai/gpt-4.1-mini')
-                  res = res2 if res2 is not None else res
-              if res is None:
-                  safe_print('model_id=none http_status=error content_type=none valid_openai_json=no')
-                  safe_print('models_test=fail reason=E9')
-                  return
-              safe_print(f"model_id={res['model']} http_status={res['status']} content-type={res['content_type']} valid_openai_json={res['valid_openai_json']}")
-              for k,v in res.get('rate_limits',{}).items():
-                  safe_print(f"rate_limit {k}: {v}")
-              ok = (res.get('status') == 200 and res.get('valid_openai_json') == 'yes')
-              safe_print('models_test=pass reason=ok' if ok else f"models_test=fail reason=E10")
+              # (b) inference
+              payload = {"model":"openai/gpt-4.1","messages":[{"role":"user","content":"Reply with the single word OK"}],"max_tokens":5}
+              st, hdrs, body = do_post('https://models.github.ai/inference/chat/completions', payload)
+              ct = hdrs.get('Content-Type') or hdrs.get('content-type') or ''
+              safe_print(f"inference_endpoint=models.github.ai")
+              safe_print(f"inference_http_status={st}")
+              safe_print(f"inference_content_type={ct}")
+              safe_print(f"inference_body={trunc(body)}")
+              print_rate_headers(hdrs)
+              ok = is_valid_completion(body)
+
+              # (c) legacy fallback if needed
+              if not ok:
+                  payload2 = {"model":"gpt-4.1","messages":[{"role":"user","content":"Reply with the single word OK"}],"max_tokens":5}
+                  st2, hdrs2, body2 = do_post('https://models.inference.ai.azure.com/chat/completions', payload2)
+                  ct2 = hdrs2.get('Content-Type') or hdrs2.get('content-type') or ''
+                  safe_print(f"inference_endpoint=models.inference.ai.azure.com")
+                  safe_print(f"inference_http_status={st2}")
+                  safe_print(f"inference_content_type={ct2}")
+                  safe_print(f"inference_body={trunc(body2)}")
+                  print_rate_headers(hdrs2)
+                  if is_valid_completion(body2):
+                      ok = True
+                      safe_print("models_working_endpoint=models.inference.ai.azure.com")
+                  else:
+                      safe_print("models_working_endpoint=none")
+              else:
+                  safe_print("models_working_endpoint=models.github.ai")
+
+              safe_print('models_test=pass reason=ok' if ok else 'models_test=fail reason=E10')
 
           if __name__ == '__main__':
               main()
