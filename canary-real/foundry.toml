@@ -1,8 +1,0 @@
-[profile.default]
-src = "src"
-out = "out"
-libs = []
-solc_version = "0.8.20"
-evm_version = "cancun"
-bytecode_hash = "none"
-cbor_metadata = false

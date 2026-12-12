@@ -10,12 +10,12 @@ while [ $# -gt 0 ]; do
     --mode) MODE="$2"; shift 2 ;;
     --log) LOG="$2"; shift 2 ;;
     --) shift; CMD=("$@"); break ;;
-    *) echo "failed=1"; exit 2 ;;
+    *) echo "tool=${MODE:-unknown} tests=0 passed=0 failed=0 calls=0 timeouts=0 JOB_VALID=no reason=bad_args"; exit 2 ;;
   esac
 done
 
 if [ -z "$MODE" ] || [ -z "$LOG" ] || [ ${#CMD[@]} -eq 0 ]; then
-  echo "failed=1"
+  echo "tool=${MODE:-unknown} tests=0 passed=0 failed=0 calls=0 timeouts=0 JOB_VALID=no reason=bad_args"
   exit 2
 fi
 
@@ -30,19 +30,18 @@ TESTS=0
 PASSED=0
 FAILED=0
 CALLS=0
+TIMEOUTS=0
 HAS_SUMMARY=no
 
 parse_medusa() {
-  # Medusa summary e.g. "fuzzing test results ... 1 tests passed, 0 failed, 0 skipped"
   local line
-  line="$(grep -E '[0-9]+ tests? passed' "$LOG" | tail -n 1 || true)"
+  line="$(grep -E 'Test summary:.*passed.*failed' "$LOG" | tail -n 1 || true)"
   if [ -n "$line" ]; then
-    PASSED="$(echo "$line" | grep -oE '[0-9]+ tests? passed' | head -n1 | grep -oE '[0-9]+' || echo 0)"
-    FAILED="$(echo "$line" | grep -oE '[0-9]+ (tests? )?failed' | head -n1 | grep -oE '[0-9]+' || echo 0)"
+    PASSED="$(echo "$line" | grep -oE '[0-9]+ test\(s\) passed' | head -n1 | grep -oE '[0-9]+' || echo 0)"
+    FAILED="$(echo "$line" | grep -oE '[0-9]+ test\(s\) failed' | head -n1 | grep -oE '[0-9]+' || echo 0)"
     TESTS=$((PASSED + FAILED))
     HAS_SUMMARY=yes
   fi
-  # calls: "total calls: N" or "calls: N"
   local c
   c="$(grep -oiE 'total calls[^0-9]*[0-9]+' "$LOG" | tail -n 1 | grep -oE '[0-9]+' | tail -n 1 || true)"
   if [ -z "$c" ]; then
@@ -52,18 +51,26 @@ parse_medusa() {
 }
 
 parse_echidna() {
-  # Echidna summary line like: "N/M tests"
   local line
-  line="$(grep -E '[0-9]+/[0-9]+ tests? ' "$LOG" | tail -n 1 || true)"
+  line="$(grep -E 'tests:[[:space:]]*[0-9]+/[0-9]+' "$LOG" | tail -n 1 || true)"
   if [ -n "$line" ]; then
     PASSED="$(echo "$line" | grep -oE '[0-9]+/[0-9]+' | head -n1 | cut -d/ -f1 || echo 0)"
     TESTS="$(echo "$line" | grep -oE '[0-9]+/[0-9]+' | head -n1 | cut -d/ -f2 || echo 0)"
     FAILED=$((TESTS - PASSED))
     HAS_SUMMARY=yes
   fi
-  # calls from "fuzzing: N/M" or "calls: N"
+  # fallback: count passing/failing lines
+  if [ "$HAS_SUMMARY" = "no" ]; then
+    local p f
+    p="$(grep -cE ': passing' "$LOG" 2>/dev/null || true)"
+    f="$(grep -cE ': failing' "$LOG" 2>/dev/null || true)"
+    p="${p:-0}"; f="${f:-0}"
+    if [ "$p" -gt 0 ] || [ "$f" -gt 0 ]; then
+      PASSED="$p"; FAILED="$f"; TESTS=$((PASSED + FAILED)); HAS_SUMMARY=yes
+    fi
+  fi
   local c
-  c="$(grep -oiE 'fuzzing:[[:space:]]*[0-9]+' "$LOG" | tail -n 1 | grep -oE '[0-9]+' | tail -n 1 || true)"
+  c="$(grep -oiE 'Total calls:[[:space:]]*[0-9]+' "$LOG" | tail -n 1 | grep -oE '[0-9]+' | tail -n 1 || true)"
   if [ -z "$c" ]; then
     c="$(grep -oiE 'calls:[[:space:]]*[0-9]+' "$LOG" | tail -n 1 | grep -oE '[0-9]+' | tail -n 1 || true)"
   fi
@@ -72,32 +79,24 @@ parse_echidna() {
 
 parse_halmos() {
   local line
-  line="$(grep -E '[0-9]+ passed, [0-9]+ failed, [0-9]+ timeout' "$LOG" | tail -n 1 || true)"
+  line="$(grep -E 'Symbolic test result:.*passed' "$LOG" | tail -n 1 || true)"
   if [ -n "$line" ]; then
     PASSED="$(echo "$line" | grep -oE '[0-9]+ passed' | head -n1 | grep -oE '[0-9]+' || echo 0)"
     FAILED="$(echo "$line" | grep -oE '[0-9]+ failed' | head -n1 | grep -oE '[0-9]+' || echo 0)"
-    local TIMEOUT
-    TIMEOUT="$(echo "$line" | grep -oE '[0-9]+ timeout' | head -n1 | grep -oE '[0-9]+' || echo 0)"
-    TESTS=$((PASSED + FAILED + TIMEOUT))
-    CALLS="$TESTS"
+    local TO
+    TO="$(echo "$line" | grep -oE '[0-9]+ timeout' | head -n1 | grep -oE '[0-9]+' || echo 0)"
+    TIMEOUTS="${TO:-0}"
+    TESTS=$((PASSED + FAILED + TIMEOUTS))
+    CALLS="${TESTS}"
     HAS_SUMMARY=yes
   fi
 }
 
 parse_build() {
-  # Treat successful forge build as 1/1/0/1 when exit is 0 and no bad markers
   if [ "$CMD_STATUS" -eq 0 ]; then
-    TESTS=1
-    PASSED=1
-    FAILED=0
-    CALLS=1
-    HAS_SUMMARY=yes
+    TESTS=1; PASSED=1; FAILED=0; CALLS=1; TIMEOUTS=0; HAS_SUMMARY=yes
   else
-    TESTS=1
-    PASSED=0
-    FAILED=1
-    CALLS=0
-    HAS_SUMMARY=no
+    TESTS=1; PASSED=0; FAILED=1; CALLS=0; TIMEOUTS=0; HAS_SUMMARY=yes
   fi
 }
 
@@ -107,45 +106,41 @@ case "$MODE" in
   halmos) parse_halmos ;;
   build) parse_build ;;
   *)
-    # generic: try to detect
-    if grep -qE '[0-9]+ passed, [0-9]+ failed, [0-9]+ timeout' "$LOG"; then parse_halmos;
-    elif grep -qE '[0-9]+/[0-9]+ tests? ' "$LOG"; then parse_echidna;
-    elif grep -qE '[0-9]+ tests? passed' "$LOG"; then parse_medusa;
+    if grep -qE 'Symbolic test result:.*passed' "$LOG" 2>/dev/null; then parse_halmos;
+    elif grep -qE 'tests:[[:space:]]*[0-9]+/[0-9]+' "$LOG" 2>/dev/null; then parse_echidna;
+    elif grep -qE 'Test summary:.*passed.*failed' "$LOG" 2>/dev/null; then parse_medusa;
     fi
     ;;
 esac
 
 BAD=no
-for pat in 'AesonException' 'not found in PATH' 'Error in $' 'invalid address' 'ModuleNotFoundError' 'compile error' 'Compiler run failed' 'hevm'; do
-  if grep -Fq -- "$pat" "$LOG"; then BAD=yes; break; fi
+BAD_REASON=""
+for pat in 'AesonException' 'not found in PATH' 'Error in $' 'invalid address' 'ModuleNotFoundError' 'compile error' 'Compiler run failed' 'hevm internal error'; do
+  if grep -Fq -- "$pat" "$LOG" 2>/dev/null; then BAD=yes; BAD_REASON="bad_marker"; break; fi
 done
-
-CRASH=no
 if grep -Eq 'panic:|SIGSEGV|segmentation violation' "$LOG" 2>/dev/null; then
-  CRASH=yes
+  BAD=yes; BAD_REASON="panic"
+fi
+if [ "$CMD_STATUS" -eq 143 ]; then
+  BAD=yes; BAD_REASON="exit_143"
 fi
 
+REASON="ok"
 JOB_VALID=no
-if [ "$HAS_SUMMARY" = "yes" ] && [ "${CALLS:-0}" -gt 0 ] && [ "$BAD" = "no" ] && [ "$CRASH" = "no" ]; then
-  JOB_VALID=yes
+if [ "$HAS_SUMMARY" = "no" ]; then
+  REASON="no_summary"
+elif [ "$BAD" = "yes" ]; then
+  REASON="$BAD_REASON"
+elif [ "$MODE" = "halmos" ]; then
+  if [ "${TESTS:-0}" -gt 0 ]; then JOB_VALID=yes; REASON="ok"; else REASON="no_tests"; fi
+else
+  if [ "${TESTS:-0}" -gt 0 ] && [ "${CALLS:-0}" -gt 0 ]; then JOB_VALID=yes; REASON="ok";
+  elif [ "${TESTS:-0}" -le 0 ]; then REASON="no_tests";
+  else REASON="no_calls"; fi
 fi
 
-# No valid summary / crash => never emit misleading counts.
-if [ "$HAS_SUMMARY" = "no" ] || [ "$CRASH" = "yes" ]; then
-  echo "JOB_VALID=no reason=no_summary"
-  exit 1
-fi
-
-# Hard rule: if failed>0 print only failed=N
-if [ "${FAILED:-0}" -gt 0 ]; then
-  echo "failed=$FAILED calls=$CALLS"
-  # Tool ran and produced a real summary.
-  exit 0
-fi
-
-echo "tests=$TESTS passed=$PASSED failed=$FAILED calls=$CALLS JOB_VALID=$JOB_VALID"
+echo "tool=$MODE tests=$TESTS passed=$PASSED failed=$FAILED calls=$CALLS timeouts=$TIMEOUTS JOB_VALID=$JOB_VALID reason=$REASON"
 if [ "$JOB_VALID" != "yes" ]; then
-  echo "JOB_VALID=no reason=no_summary"
   exit 1
 fi
 exit 0

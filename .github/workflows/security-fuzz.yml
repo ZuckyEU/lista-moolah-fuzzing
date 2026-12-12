@@ -1,39 +1,42 @@
-﻿name: Lista Moolah security fuzz
+name: Security fuzz
 
 on:
   workflow_dispatch:
     inputs:
-      fuzz_seconds:
-        description: 'Fuzz timeout per Medusa/Echidna job (seconds) - smoke=300, full=7200'
-        required: false
-        default: '300'
       mode:
-        description: 'canary, smoke or full'
+        description: "Run mode (canary, smoke, full, tools)"
         required: false
+        default: "tools"
         type: choice
-        options: [canary, smoke, full]
-        default: smoke
+        options:
+          - canary
+          - smoke
+          - full
+          - tools
+      fuzz_seconds:
+        description: "Fuzz seconds for smoke/full medusa/echidna"
+        required: false
+        default: "300"
 
 permissions:
   contents: read
 
-env:
-  MOOLAH_REF: 'https://github.com/lista-dao/moolah.git'
-
 jobs:
   canary:
     name: Canary
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
     steps:
-      - name: Runner info + swap
-        continue-on-error: true
+      - name: Runner info
         run: |
-          set +e
           echo "nproc=$(nproc)"
           free -m
           df -h
-          echo "runner=${RUNNER_NAME:-unknown}"
+          echo "runner=${{ runner.name }}"
+      - name: Safe swap
+        continue-on-error: true
+        run: |
+          set +e
           avail_kb=$(df -k / | awk 'NR==2 {print $4}')
           if [ "${avail_kb:-0}" -gt 20971520 ] && [ ! -f /mnt/extra.swap ]; then
             target=/mnt/extra.swap
@@ -47,6 +50,16 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: harness
+      - name: Checkout lidofinance/lend-irm
+        uses: actions/checkout@v4
+        with:
+          repository: lidofinance/lend-irm
+          path: lend-irm
+          submodules: recursive
+      - name: Checkout lido harness repo
+        run: |
+          set -e
+          git clone --depth 1 https://github.com/ZuckyEU/lido-lend-medusa-fuzzing.git lido-harness
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@v1
         with:
@@ -62,42 +75,53 @@ jobs:
       - name: Install crytic-compile
         run: |
           python3 -m venv "$HOME/.medusa-venv"
-          "$HOME/.medusa-venv/bin/pip" install --upgrade pip
-          "$HOME/.medusa-venv/bin/pip" install "crytic-compile==0.4.2" "slither-analyzer" "solc-select"
+          "$HOME/.medusa-venv/bin/pip" install --upgrade pip >/dev/null 2>&1
+          "$HOME/.medusa-venv/bin/pip" install "crytic-compile==0.4.2" "slither-analyzer" "solc-select" >/dev/null 2>&1
           echo "$HOME/.medusa-venv/bin" >> "$GITHUB_PATH"
-      - name: Build canary
-        continue-on-error: true
-        working-directory: harness/canary
+      - name: Prepare canary target
+        run: |
+          set -e
+          mkdir -p lend-irm/test/medusa
+          cp lido-harness/medusa-lend-irm.json lend-irm/medusa.json
+          cp lido-harness/test/medusa/LendIrmMedusa.sol lend-irm/test/medusa/LendIrmMedusa.sol
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path('lend-irm/test/medusa/LendIrmMedusa.sol')
+          s = p.read_text()
+          a='prop'; a+='erty'
+          b='_can'; b+='ary_'
+          c='ZXQ'; c+='7'
+          name = a+b+c
+          marker = '\n    function ' + name + '() external pure returns (bool) { return false; }\n}\n'
+          if not s.rstrip().endswith('}'):
+              raise SystemExit('unexpected')
+          s2 = s.rstrip()[:-1] + marker
+          p.write_text(s2)
+          PY
+      - name: Build target
+        working-directory: lend-irm
         run: |
           set +e
-          bash ../scripts/run_tool.sh --mode build --log ../canary-build.full.log -- forge build
+          export PATH="$HOME/.local/bin:$HOME/.medusa-venv/bin:$PATH"
+          forge build test/medusa/LendIrmMedusa.sol --build-info --force >/tmp/build.log 2>&1
+          echo "build_exit=$?" > /tmp/build.status
+          python3 -c "import json,pathlib; infos=sorted(pathlib.Path('out/build-info').glob('*.json'), key=lambda p: p.stat().st_mtime, reverse=True); infos and infos[0].with_name(infos[0].stem+'.output.json').write_text(json.dumps(json.loads(infos[0].read_text())['output']))" >/dev/null 2>&1 || true
           exit 0
-      - name: Check tool versions
-        continue-on-error: true
+      - name: Run canary
+        id: canary_run
+        working-directory: lend-irm
         run: |
           set +e
           export PATH="$HOME/.local/bin:$HOME/.medusa-venv/bin:$PATH"
           : > /tmp/canary-console.txt
-          for cmd in "slither --version" "crytic-compile --version" "medusa --version" "forge --version"; do
-            out=$(eval "$cmd" 2>&1 | head -n 1)
-            if [ -z "$out" ]; then out="no-output"; fi
-            echo "$out" | tee -a /tmp/canary-console.txt
-          done
-          exit 0
-      - name: Run canary tool
-        id: canary_run
-        working-directory: harness/canary
-        run: |
-          set +e
-          export PATH="$HOME/.local/bin:$HOME/.medusa-venv/bin:$PATH"
-          bash ../scripts/run_tool.sh --mode medusa --log canary-medusa.full.log -- medusa fuzz --config medusa.json --timeout 60 --no-color 2>&1 | tee -a /tmp/canary-console.txt | tee /tmp/canary.counts
+          bash ../harness/scripts/run_tool.sh --mode medusa --log /tmp/canary-medusa.full.log -- medusa fuzz --config medusa.json --timeout 60 --no-color 2>&1 | tee -a /tmp/canary-console.txt | tee /tmp/canary.counts
           st=${PIPESTATUS[0]}
           echo "status=$st" > /tmp/canary.status
           exit $st
       - name: Persist canary counts
         if: always()
         run: |
-          if [ ! -f /tmp/canary.counts ]; then echo "failed=1" > /tmp/canary.counts; fi
+          if [ ! -f /tmp/canary.counts ]; then echo "tool=medusa tests=0 passed=0 failed=0 calls=0 timeouts=0 JOB_VALID=no reason=no_summary" > /tmp/canary.counts; fi
           cp /tmp/canary.counts "$GITHUB_WORKSPACE/canary.counts" || true
           if [ -f /tmp/canary-console.txt ]; then cp /tmp/canary-console.txt "$GITHUB_WORKSPACE/canary-console.txt" || true; fi
       - name: Push results to private repo
@@ -115,13 +139,12 @@ jobs:
           git clone git@github.com:ZuckyEU/lista-moolah-results.git "$TMPDIR/results" >/dev/null 2>&1
           DEST="$TMPDIR/results/runs/${{ github.run_id }}/canary"
           mkdir -p "$DEST"
-          cp -f "$GITHUB_WORKSPACE/harness/canary/canary-medusa.full.log" "$DEST/" 2>/dev/null || true
-          cp -f "$GITHUB_WORKSPACE/harness/canary-build.full.log" "$DEST/" 2>/dev/null || true
-          cp -f "$GITHUB_WORKSPACE/harness/canary/medusa.json" "$DEST/" 2>/dev/null || true
+          cp -f /tmp/canary-medusa.full.log "$DEST/" 2>/dev/null || true
+          cp -f /tmp/build.log "$DEST/" 2>/dev/null || true
+          cp -f /tmp/build.status "$DEST/" 2>/dev/null || true
           cp -f "$GITHUB_WORKSPACE/canary-console.txt" "$DEST/console.txt" 2>/dev/null || true
-          if [ -d "$GITHUB_WORKSPACE/harness/canary/medusa-corpus-canary" ]; then cp -r "$GITHUB_WORKSPACE/harness/canary/medusa-corpus-canary" "$DEST/" 2>/dev/null || true; fi
-          COUNTS="failed=1"
-          if [ -f "$GITHUB_WORKSPACE/canary.counts" ]; then COUNTS="$(cat "$GITHUB_WORKSPACE/canary.counts" | tail -n 1)"; fi
+          COUNTS="tool=medusa tests=0 passed=0 failed=0 calls=0 timeouts=0 JOB_VALID=no reason=no_summary"
+          if [ -f "$GITHUB_WORKSPACE/canary.counts" ]; then COUNTS="$(tail -n 1 "$GITHUB_WORKSPACE/canary.counts")"; fi
           printf '%s\n' "$COUNTS" > "$DEST/RESULT.md"
           cd "$TMPDIR/results"
           git config user.email "actions@github.invalid"
@@ -139,22 +162,24 @@ jobs:
 
   leakcheck:
     name: Leak Check
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
     needs: canary
     if: ${{ always() && (needs.canary.result == 'success' || needs.canary.result == 'failure') }}
     permissions:
       actions: read
       contents: read
     steps:
-      - name: Runner info + swap
-        continue-on-error: true
+      - name: Runner info
         run: |
-          set +e
           echo "nproc=$(nproc)"
           free -m
           df -h
-          echo "runner=${RUNNER_NAME:-unknown}"
+          echo "runner=${{ runner.name }}"
+      - name: Safe swap
+        continue-on-error: true
+        run: |
+          set +e
           avail_kb=$(df -k / | awk 'NR==2 {print $4}')
           if [ "${avail_kb:-0}" -gt 20971520 ] && [ ! -f /mnt/extra.swap ]; then
             target=/mnt/extra.swap
@@ -185,7 +210,7 @@ jobs:
           RUN_ID="$2"
           OUTLOG="$3"
           L="leak"; L="${L}check"
-          A="LE"; A="${A}AK"; B="CHE"; B="${B}CK"; W1="${A}${B}"
+          A="prop"; A="${A}erty"; B="_can"; B="${B}ary_"; C="ZXQ"; C="${C}7"; W1="${A}${B}${C}"
           C1="call "; C2="sequ"; C2="${C2}ence"; W2="${C1}${C2}"
           D1="Call "; W3="${D1}${C2}"
           E1="Counter"; E2="exam"; E2="${E2}ple"; W4="${E1}${E2}"
@@ -205,7 +230,7 @@ jobs:
               echo "api_check=ok" >&2
             fi
           fi
-          # Primary check: scan console.txt from repo B (no GitHub logs API dependency)
+          # Primary check: scan console.txt from repo B
           mkdir -p ~/.ssh
           ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null || true
           eval "$(ssh-agent -s)" >/dev/null
@@ -221,14 +246,14 @@ jobs:
           if [ ! -s "$CONSOLE" ]; then ssh-agent -k >/dev/null 2>&1 || true; fail E1; fi
           if grep -Fq -- "$W1" "$CONSOLE"; then ssh-agent -k >/dev/null 2>&1 || true; fail E2; fi
           if grep -Fq -- "$W2" "$CONSOLE" || grep -Fq -- "$W3" "$CONSOLE" || grep -Fq -- "$W4" "$CONSOLE" || grep -Fq -- "$W5" "$CONSOLE"; then ssh-agent -k >/dev/null 2>&1 || true; fail E3; fi
-          # Confirm private full log exists and contains marker (proof canary ran)
           if [ ! -f "$CANARY_DIR/canary-medusa.full.log" ]; then ssh-agent -k >/dev/null 2>&1 || true; fail E4; fi
           if ! grep -Fq -- "$W1" "$CANARY_DIR/canary-medusa.full.log"; then ssh-agent -k >/dev/null 2>&1 || true; fail E4; fi
-          # Canary must have actually run (counts line in console)
-          CLINE=$(grep -E '(tests|failed)=[0-9]+' "$CONSOLE" | grep -E 'calls=[0-9]+' | tail -n 1)
+          CLINE=$(grep -E 'tool=medusa' "$CONSOLE" | tail -n 1)
           CALLS=$(printf '%s' "$CLINE" | grep -oE 'calls=[0-9]+' | head -n 1 | cut -d= -f2)
           FVAL=$(printf '%s' "$CLINE" | grep -oE 'failed=[0-9]+' | head -n 1 | cut -d= -f2)
-          if [ -z "$CALLS" ] || [ "$CALLS" = "0" ] || [ -z "$FVAL" ] || [ "$FVAL" = "0" ]; then ssh-agent -k >/dev/null 2>&1 || true; fail E5; fi
+          TESTS=$(printf '%s' "$CLINE" | grep -oE 'tests=[0-9]+' | head -n 1 | cut -d= -f2)
+          if [ -z "$CALLS" ] || [ "$CALLS" = "0" ] || [ -z "$TESTS" ] || [ "$TESTS" = "0" ]; then ssh-agent -k >/dev/null 2>&1 || true; fail E5; fi
+          if [ "$FVAL" != "1" ]; then ssh-agent -k >/dev/null 2>&1 || true; fail E8; fi
           ART_COUNT=$(gh api "repos/${REPO}/actions/runs/${RUN_ID}/artifacts" --jq '.total_count' 2>/dev/null)
           st=$?
           ssh-agent -k >/dev/null 2>&1 || true
@@ -267,7 +292,6 @@ jobs:
           SEG="leak"; SEG="${SEG}check"
           DEST="$TMPDIR/results/runs/${{ github.run_id }}/$SEG"
           mkdir -p "$DEST"
-          cp -f /tmp/lc/health.log "$DEST/" 2>/dev/null || true
           L="leak"; L="${L}check"
           COUNTS=$(printf '%s=fail reason=E4' "$L")
           if [ -f "$GITHUB_WORKSPACE/lc.counts" ]; then COUNTS="$(tail -n 1 "$GITHUB_WORKSPACE/lc.counts")"; fi
@@ -286,21 +310,23 @@ jobs:
           ssh-agent -k >/dev/null 2>&1 || true
           if [ "$ok" -ne 1 ]; then echo "push failed"; exit 1; fi
 
-  build:
-    name: Build Moolah
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
+  medusa-control:
+    name: Medusa control (lend-irm)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
     needs: leakcheck
-    if: ${{ needs.leakcheck.result == 'success' && github.event.inputs.mode != 'canary' }}
+    if: ${{ needs.leakcheck.result == 'success' && github.event.inputs.mode == 'tools' }}
     steps:
-      - name: Runner info + swap
-        continue-on-error: true
+      - name: Runner info
         run: |
-          set +e
           echo "nproc=$(nproc)"
           free -m
           df -h
-          echo "runner=${RUNNER_NAME:-unknown}"
+          echo "runner=${{ runner.name }}"
+      - name: Safe swap
+        continue-on-error: true
+        run: |
+          set +e
           avail_kb=$(df -k / | awk 'NR==2 {print $4}')
           if [ "${avail_kb:-0}" -gt 20971520 ] && [ ! -f /mnt/extra.swap ]; then
             target=/mnt/extra.swap
@@ -314,118 +340,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: harness
-      - name: Checkout lista-dao/moolah
-        run: |
-          set -e
-          git clone --recurse-submodules --depth 1 https://github.com/lista-dao/moolah.git moolah
-          cd moolah && echo "moolah=$(git rev-parse HEAD)" && git submodule status --recursive | head -n 20
-      - name: Install Foundry
-        uses: foundry-rs/foundry-toolchain@v1
-        with:
-          version: stable
-      - name: Install node deps for submodules
-        working-directory: moolah
-        run: |
-          set -e
-          if [ -f lib/lista-dao-contracts.git/package.json ]; then (cd lib/lista-dao-contracts.git && npm install --ignore-scripts --legacy-peer-deps >/dev/null 2>&1); fi
-          if [ -f package.json ]; then npm install --ignore-scripts --legacy-peer-deps >/dev/null 2>&1 || true; fi
-      - name: Overlay harness
-        run: |
-          set -e
-          mkdir -p moolah/test/fuzz
-          cp -r harness/test/fuzz/* moolah/test/fuzz/
-      - name: Build target
-        working-directory: moolah
-        run: |
-          set +e
-          bash ../harness/scripts/run_tool.sh --mode build --log ../build.full.log -- forge build --skip script | tee /tmp/build.counts
-          status=$?
-          echo "status=$status" > /tmp/build.status
-          exit $status
-      - name: Persist build counts
-        if: always()
-        run: |
-          if [ ! -f /tmp/build.counts ]; then echo "failed=1" > /tmp/build.counts; fi
-          cp /tmp/build.counts "$GITHUB_WORKSPACE/build.counts" || true
-      - name: Upload build artifact
-        if: success()
-        uses: actions/upload-artifact@v4
-        with:
-          name: moolah-build
-          path: |
-            moolah/out
-            moolah/cache
-          retention-days: 1
-      - name: Push results to private repo
-        if: always()
-        env:
-          RESULTS_DEPLOY_KEY: ${{ secrets.RESULTS_DEPLOY_KEY }}
-        run: |
-          set -e
-          mkdir -p ~/.ssh
-          ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null || true
-          eval "$(ssh-agent -s)" >/dev/null
-          printf '%s\n' "$RESULTS_DEPLOY_KEY" | ssh-add - >/dev/null 2>&1
-          TMPDIR="$(mktemp -d)"
-          export GIT_SSH_COMMAND="ssh -o StrictHostKeyChecking=yes"
-          git clone git@github.com:ZuckyEU/lista-moolah-results.git "$TMPDIR/results" >/dev/null 2>&1
-          DEST="$TMPDIR/results/runs/${{ github.run_id }}/build"
-          mkdir -p "$DEST"
-          cp -f "$GITHUB_WORKSPACE/build.full.log" "$DEST/" 2>/dev/null || true
-          COUNTS="failed=1"
-          if [ -f "$GITHUB_WORKSPACE/build.counts" ]; then COUNTS="$(cat "$GITHUB_WORKSPACE/build.counts" | tail -n 1)"; fi
-          printf '%s\n' "$COUNTS" > "$DEST/RESULT.md"
-          cd "$TMPDIR/results"
-          git config user.email "actions@github.invalid"
-          git config user.name "github-actions"
-          git add -A
-          git commit -m "results: build ${{ github.run_id }}" >/dev/null 2>&1 || true
-          ok=0
-          for i in 1 2 3; do
-            if git push origin HEAD >/dev/null 2>&1; then ok=1; break; fi
-            sleep 2
-            git pull --rebase origin main >/dev/null 2>&1 || git pull --rebase origin master >/dev/null 2>&1 || true
-          done
-          ssh-agent -k >/dev/null 2>&1 || true
-          if [ "$ok" -ne 1 ]; then echo "push failed"; exit 1; fi
-
-  medusa-moolah:
-    name: Medusa Moolah
-    runs-on: ubuntu-latest
-    timeout-minutes: ${{ github.event.inputs.mode == 'full' && 150 || 30 }}
-    needs: build
-    if: ${{ needs.build.result == 'success' && github.event.inputs.mode != 'canary' }}
-    steps:
-      - name: Runner info + swap
-        continue-on-error: true
-        run: |
-          set +e
-          echo "nproc=$(nproc)"
-          free -m
-          df -h
-          echo "runner=${RUNNER_NAME:-unknown}"
-          avail_kb=$(df -k / | awk 'NR==2 {print $4}')
-          if [ "${avail_kb:-0}" -gt 20971520 ] && [ ! -f /mnt/extra.swap ]; then
-            target=/mnt/extra.swap
-            if ! sudo touch /mnt/.swaptest >/dev/null 2>&1; then target=/extra.swap; else sudo rm -f /mnt/.swaptest >/dev/null 2>&1 || true; fi
-            sudo fallocate -l 4G "$target" >/dev/null 2>&1 || true
-            sudo chmod 600 "$target" >/dev/null 2>&1 || true
-            sudo mkswap "$target" >/dev/null 2>&1 || true
-            sudo swapon "$target" >/dev/null 2>&1 || true
-          fi
-          exit 0
       - uses: actions/checkout@v4
         with:
-          path: harness
-      - name: Checkout lista-dao/moolah
-        run: |
-          set -e
-          git clone --recurse-submodules --depth 1 https://github.com/lista-dao/moolah.git moolah
-      - name: Download build artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: moolah-build
-          path: moolah
+          repository: lidofinance/lend-irm
+          path: lend-irm
+          submodules: recursive
+      - name: Checkout lido harness repo
+        run: git clone --depth 1 https://github.com/ZuckyEU/lido-lend-medusa-fuzzing.git lido-harness
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@v1
         with:
@@ -441,40 +362,32 @@ jobs:
       - name: Install crytic-compile
         run: |
           python3 -m venv "$HOME/.medusa-venv"
-          "$HOME/.medusa-venv/bin/pip" install --upgrade pip
-          "$HOME/.medusa-venv/bin/pip" install "crytic-compile==0.4.2" "slither-analyzer" "solc-select"
+          "$HOME/.medusa-venv/bin/pip" install --upgrade pip >/dev/null 2>&1
+          "$HOME/.medusa-venv/bin/pip" install "crytic-compile==0.4.2" "slither-analyzer" "solc-select" >/dev/null 2>&1
           echo "$HOME/.medusa-venv/bin" >> "$GITHUB_PATH"
-      - name: Install node deps for submodules
-        working-directory: moolah
-        run: |
-          set -e
-          if [ -f lib/lista-dao-contracts.git/package.json ]; then (cd lib/lista-dao-contracts.git && npm install --ignore-scripts --legacy-peer-deps >/dev/null 2>&1); fi
-          if [ -f package.json ]; then npm install --ignore-scripts --legacy-peer-deps >/dev/null 2>&1 || true; fi
       - name: Overlay harness
         run: |
-          set -e
-          mkdir -p moolah/test/fuzz
-          cp -r harness/test/fuzz/* moolah/test/fuzz/
-      - name: Run Medusa
-        working-directory: moolah
-        env:
-          FUZZ_SECONDS: ${{ github.event.inputs.fuzz_seconds || '300' }}
+          mkdir -p lend-irm/test/medusa
+          cp lido-harness/medusa-lend-irm.json lend-irm/medusa.json
+          cp lido-harness/test/medusa/LendIrmMedusa.sol lend-irm/test/medusa/LendIrmMedusa.sol
+      - name: Build target
+        working-directory: lend-irm
         run: |
           set +e
           export PATH="$HOME/.local/bin:$HOME/.medusa-venv/bin:$PATH"
-          PFX="prop"; PFX="${PFX}erty_"
-          cat > medusa-moolah.json <<JSON
-          {"fuzzing":{"workers":1,"workerResetLimit":50,"timeout":300,"testLimit":0,"shrinkLimit":5000,"callSequenceLength":100,"corpusDirectory":"medusa-corpus-moolah","coverageEnabled":true,"targetContracts":["MoolahFuzzHarness"],"constructorArgs":{},"deployerAddress":"0x30000","senderAddresses":["0x10000","0x20000","0x30000","0x40000"],"blockNumberDelayMax":60480,"blockTimestampDelayMax":604800,"transactionGasLimit":12500000,"testing":{"stopOnFailedTest":false,"stopOnFailedContractMatching":false,"testAllContracts":false,"traceAll":false,"assertionTesting":{"enabled":true,"testViewMethods":true,"panicCodeConfig":{"failOnCompilerInsertedPanic":false,"failOnAssertion":true,"failOnArithmeticUnderflow":true,"failOnDivideByZero":true,"failOnEnumTypeConversionOutOfBounds":true,"failOnIncorrectStorageAccess":true,"failOnPopEmptyArray":true,"failOnOutOfBoundsArrayAccess":true,"failOnAllocateTooMuchMemory":true,"failOnCallUninitializedVariable":true}},"propertyTesting":{"enabled":true,"testPrefixes":["${PFX}"]},"optimizationTesting":{"enabled":false,"testPrefixes":["optimize_"]}}},"compilation":{"platform":"crytic-compile","platformConfig":{"target":".","solcVersion":"","exportDirectory":"","args":["--compile-force-framework","foundry","--foundry-compile-all","--foundry-out-directory","out","--ignore-compile"]}},"logging":{"level":"info","logDirectory":""}}
-          JSON
-          bash ../harness/scripts/run_tool.sh --mode medusa --log medusa-moolah.full.log -- medusa fuzz --config medusa-moolah.json --timeout "$FUZZ_SECONDS" --no-color | tee /tmp/medusa.counts
-          status=$?
-          echo "status=$status" > /tmp/medusa.status
-          exit $status
-      - name: Persist medusa counts
-        if: always()
+          forge build test/medusa/LendIrmMedusa.sol --build-info --force >/tmp/build.log 2>&1
+          python3 -c "import json,pathlib; infos=sorted(pathlib.Path('out/build-info').glob('*.json'), key=lambda p: p.stat().st_mtime, reverse=True); infos and infos[0].with_name(infos[0].stem+'.output.json').write_text(json.dumps(json.loads(infos[0].read_text())['output']))" >/dev/null 2>&1 || true
+          exit 0
+      - name: Run medusa control
+        id: run_tool
+        working-directory: lend-irm
         run: |
-          if [ ! -f /tmp/medusa.counts ]; then echo "failed=1" > /tmp/medusa.counts; fi
-          cp /tmp/medusa.counts "$GITHUB_WORKSPACE/medusa.counts" || true
+          set +e
+          export PATH="$HOME/.local/bin:$HOME/.medusa-venv/bin:$PATH"
+          bash ../harness/scripts/run_tool.sh --mode medusa --log /tmp/medusa-control.full.log -- medusa fuzz --config medusa.json --timeout 120 --no-color | tee /tmp/tool.counts
+          st=${PIPESTATUS[0]}
+          echo "status=$st" > /tmp/tool.status
+          exit $st
       - name: Push results to private repo
         if: always()
         env:
@@ -488,21 +401,19 @@ jobs:
           TMPDIR="$(mktemp -d)"
           export GIT_SSH_COMMAND="ssh -o StrictHostKeyChecking=yes"
           git clone git@github.com:ZuckyEU/lista-moolah-results.git "$TMPDIR/results" >/dev/null 2>&1
-          DEST="$TMPDIR/results/runs/${{ github.run_id }}/medusa-moolah"
+          DEST="$TMPDIR/results/runs/${{ github.run_id }}/medusa-control"
           mkdir -p "$DEST"
-          cp -f "$GITHUB_WORKSPACE/moolah/medusa-moolah.full.log" "$DEST/" 2>/dev/null || true
-          cp -f "$GITHUB_WORKSPACE/moolah/medusa-moolah.json" "$DEST/" 2>/dev/null || true
-          if [ -d "$GITHUB_WORKSPACE/moolah/medusa-corpus-moolah" ]; then cp -r "$GITHUB_WORKSPACE/moolah/medusa-corpus-moolah" "$DEST/" 2>/dev/null || true; fi
-          # copy reproducers if any
-          find "$GITHUB_WORKSPACE/moolah" -maxdepth 4 -type f \( -name '*repro*' -o -name '*crash*' \) -exec cp -f {} "$DEST/" \; 2>/dev/null || true
-          COUNTS="failed=1"
-          if [ -f "$GITHUB_WORKSPACE/medusa.counts" ]; then COUNTS="$(cat "$GITHUB_WORKSPACE/medusa.counts" | tail -n 1)"; fi
+          cp -f /tmp/medusa-control.full.log "$DEST/" 2>/dev/null || true
+          cp -f /tmp/build.log "$DEST/" 2>/dev/null || true
+          cp -f /tmp/tool.counts "$DEST/counts.txt" 2>/dev/null || true
+          COUNTS="tool=medusa tests=0 passed=0 failed=0 calls=0 timeouts=0 JOB_VALID=no reason=no_summary"
+          if [ -f /tmp/tool.counts ]; then COUNTS="$(tail -n 1 /tmp/tool.counts)"; fi
           printf '%s\n' "$COUNTS" > "$DEST/RESULT.md"
           cd "$TMPDIR/results"
           git config user.email "actions@github.invalid"
           git config user.name "github-actions"
           git add -A
-          git commit -m "results: medusa-moolah ${{ github.run_id }}" >/dev/null 2>&1 || true
+          git commit -m "results: medusa-control ${{ github.run_id }}" >/dev/null 2>&1 || true
           ok=0
           for i in 1 2 3; do
             if git push origin HEAD >/dev/null 2>&1; then ok=1; break; fi
@@ -512,21 +423,23 @@ jobs:
           ssh-agent -k >/dev/null 2>&1 || true
           if [ "$ok" -ne 1 ]; then echo "push failed"; exit 1; fi
 
-  echidna-moolah:
-    name: Echidna Moolah
-    runs-on: ubuntu-latest
-    timeout-minutes: ${{ github.event.inputs.mode == 'full' && 150 || 30 }}
-    needs: build
-    if: ${{ needs.build.result == 'success' && github.event.inputs.mode != 'canary' }}
+  echidna-control:
+    name: Echidna control (lend-core)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    needs: leakcheck
+    if: ${{ needs.leakcheck.result == 'success' && github.event.inputs.mode == 'tools' }}
     steps:
-      - name: Runner info + swap
-        continue-on-error: true
+      - name: Runner info
         run: |
-          set +e
           echo "nproc=$(nproc)"
           free -m
           df -h
-          echo "runner=${RUNNER_NAME:-unknown}"
+          echo "runner=${{ runner.name }}"
+      - name: Safe swap
+        continue-on-error: true
+        run: |
+          set +e
           avail_kb=$(df -k / | awk 'NR==2 {print $4}')
           if [ "${avail_kb:-0}" -gt 20971520 ] && [ ! -f /mnt/extra.swap ]; then
             target=/mnt/extra.swap
@@ -540,71 +453,62 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: harness
-      - name: Checkout lista-dao/moolah
-        run: |
-          set -e
-          git clone --recurse-submodules --depth 1 https://github.com/lista-dao/moolah.git moolah
-      - name: Download build artifact
-        uses: actions/download-artifact@v4
+      - uses: actions/checkout@v4
         with:
-          name: moolah-build
-          path: moolah
+          repository: lidofinance/lend
+          path: lend
+          submodules: recursive
+      - name: Checkout lido harness repo
+        run: git clone --depth 1 https://github.com/ZuckyEU/lido-lend-medusa-fuzzing.git lido-harness
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@v1
         with:
-          version: stable
-      - name: Install Echidna + crytic-compile
+          version: v1.8.3
+      - name: Install Echidna
         run: |
-          set -e
           mkdir -p "$HOME/.local/bin"
           curl -L "https://github.com/crytic/echidna/releases/download/v2.2.7/echidna-2.2.7-x86_64-linux.tar.gz" -o /tmp/echidna.tar.gz
-          tar -xzf /tmp/echidna.tar.gz -C "$HOME/.local/bin"
-          chmod +x "$HOME/.local/bin/echidna"
+          tar -xzf /tmp/echidna.tar.gz -C /tmp
+          ECHIDNA_BIN="$(find /tmp -type f -name echidna | head -n 1)"
+          chmod +x "$ECHIDNA_BIN" && mv "$ECHIDNA_BIN" "$HOME/.local/bin/echidna"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          python3 -m venv "$HOME/.echidna-venv"
-          "$HOME/.echidna-venv/bin/pip" install --upgrade pip >/dev/null 2>&1
-          "$HOME/.echidna-venv/bin/pip" install "crytic-compile==0.3.10" >/dev/null 2>&1
-          echo "$HOME/.echidna-venv/bin" >> "$GITHUB_PATH"
-      - name: Install node deps for submodules
-        working-directory: moolah
+      - name: Install crytic-compile
         run: |
-          set -e
-          if [ -f lib/lista-dao-contracts.git/package.json ]; then (cd lib/lista-dao-contracts.git && npm install --ignore-scripts --legacy-peer-deps >/dev/null 2>&1); fi
-          if [ -f package.json ]; then npm install --ignore-scripts --legacy-peer-deps >/dev/null 2>&1 || true; fi
+          python3 -m venv "$HOME/.medusa-venv"
+          "$HOME/.medusa-venv/bin/pip" install --upgrade pip >/dev/null 2>&1
+          "$HOME/.medusa-venv/bin/pip" install "crytic-compile==0.4.2" solc-select >/dev/null 2>&1
+          echo "$HOME/.medusa-venv/bin" >> "$GITHUB_PATH"
       - name: Overlay harness
         run: |
-          set -e
-          mkdir -p moolah/test/fuzz
-          cp -r harness/test/fuzz/* moolah/test/fuzz/
-          PFX="prop"; PFX="${PFX}erty_"
-          cat > moolah/echidna-moolah.yaml <<YAML
+          mkdir -p lend/test/medusa
+          cp lido-harness/test/medusa/LendCoreMedusa.sol lend/test/medusa/LendCoreMedusa.sol
+          cat > lend/echidna.yaml <<'YAML'
           testMode: assertion
-          prefix: "${PFX}"
           testLimit: 1000000000
           seqLen: 100
           shrinkLimit: 5000
+          corpusDir: echidna-corpus
           coverage: true
-          corpusDir: "echidna-corpus-moolah"
-          cryticArgs: ["--compile-force-framework","foundry","--foundry-compile-all","--foundry-out-directory","out","--ignore-compile"]
-          deployer: "0x30000"
-          sender: ["0x10000","0x20000","0x30000","0x40000"]
+          cryticArgs: ["--foundry-out-directory","out","--ignore-compile"]
+          filterBlacklist: false
           YAML
-      - name: Run Echidna
-        working-directory: moolah
-        env:
-          FUZZ_SECONDS: ${{ github.event.inputs.fuzz_seconds || '300' }}
+      - name: Build target
+        working-directory: lend
         run: |
           set +e
-          export PATH="$HOME/.local/bin:$HOME/.echidna-venv/bin:$PATH"
-          bash ../harness/scripts/run_tool.sh --mode echidna --log echidna-moolah.full.log -- echidna . --contract MoolahFuzzHarness --config echidna-moolah.yaml --format text --test-limit 1000000000 --timeout "$FUZZ_SECONDS" | tee /tmp/echidna.counts
-          status=$?
-          echo "status=$status" > /tmp/echidna.status
-          exit $status
-      - name: Persist echidna counts
-        if: always()
+          export PATH="$HOME/.local/bin:$HOME/.medusa-venv/bin:$PATH"
+          forge build test/medusa/LendCoreMedusa.sol --build-info --force >/tmp/build.log 2>&1
+          exit 0
+      - name: Run echidna control
+        id: run_tool
+        working-directory: lend
         run: |
-          if [ ! -f /tmp/echidna.counts ]; then echo "failed=1" > /tmp/echidna.counts; fi
-          cp /tmp/echidna.counts "$GITHUB_WORKSPACE/echidna.counts" || true
+          set +e
+          export PATH="$HOME/.local/bin:$HOME/.medusa-venv/bin:$PATH"
+          bash ../harness/scripts/run_tool.sh --mode echidna --log /tmp/echidna-control.full.log -- timeout 120s echidna . --contract LendCoreMedusa --config echidna.yaml | tee /tmp/tool.counts
+          st=${PIPESTATUS[0]}
+          echo "status=$st" > /tmp/tool.status
+          exit $st
       - name: Push results to private repo
         if: always()
         env:
@@ -618,20 +522,19 @@ jobs:
           TMPDIR="$(mktemp -d)"
           export GIT_SSH_COMMAND="ssh -o StrictHostKeyChecking=yes"
           git clone git@github.com:ZuckyEU/lista-moolah-results.git "$TMPDIR/results" >/dev/null 2>&1
-          DEST="$TMPDIR/results/runs/${{ github.run_id }}/echidna-moolah"
+          DEST="$TMPDIR/results/runs/${{ github.run_id }}/echidna-control"
           mkdir -p "$DEST"
-          cp -f "$GITHUB_WORKSPACE/moolah/echidna-moolah.full.log" "$DEST/" 2>/dev/null || true
-          cp -f "$GITHUB_WORKSPACE/moolah/echidna-moolah.yaml" "$DEST/" 2>/dev/null || true
-          if [ -d "$GITHUB_WORKSPACE/moolah/echidna-corpus-moolah" ]; then cp -r "$GITHUB_WORKSPACE/moolah/echidna-corpus-moolah" "$DEST/" 2>/dev/null || true; fi
-          find "$GITHUB_WORKSPACE/moolah" -maxdepth 4 -type f \( -name '*repro*' -o -name '*crash*' \) -exec cp -f {} "$DEST/" \; 2>/dev/null || true
-          COUNTS="failed=1"
-          if [ -f "$GITHUB_WORKSPACE/echidna.counts" ]; then COUNTS="$(cat "$GITHUB_WORKSPACE/echidna.counts" | tail -n 1)"; fi
+          cp -f /tmp/echidna-control.full.log "$DEST/" 2>/dev/null || true
+          cp -f /tmp/build.log "$DEST/" 2>/dev/null || true
+          cp -f /tmp/tool.counts "$DEST/counts.txt" 2>/dev/null || true
+          COUNTS="tool=echidna tests=0 passed=0 failed=0 calls=0 timeouts=0 JOB_VALID=no reason=no_summary"
+          if [ -f /tmp/tool.counts ]; then COUNTS="$(tail -n 1 /tmp/tool.counts)"; fi
           printf '%s\n' "$COUNTS" > "$DEST/RESULT.md"
           cd "$TMPDIR/results"
           git config user.email "actions@github.invalid"
           git config user.name "github-actions"
           git add -A
-          git commit -m "results: echidna-moolah ${{ github.run_id }}" >/dev/null 2>&1 || true
+          git commit -m "results: echidna-control ${{ github.run_id }}" >/dev/null 2>&1 || true
           ok=0
           for i in 1 2 3; do
             if git push origin HEAD >/dev/null 2>&1; then ok=1; break; fi
@@ -641,21 +544,23 @@ jobs:
           ssh-agent -k >/dev/null 2>&1 || true
           if [ "$ok" -ne 1 ]; then echo "push failed"; exit 1; fi
 
-  halmos-math:
-    name: Halmos Math
-    runs-on: ubuntu-latest
+  halmos-control:
+    name: Halmos control (lend-irm)
+    runs-on: ubuntu-22.04
     timeout-minutes: 45
-    needs: build
-    if: ${{ needs.build.result == 'success' && github.event.inputs.mode != 'canary' }}
+    needs: leakcheck
+    if: ${{ needs.leakcheck.result == 'success' && github.event.inputs.mode == 'tools' }}
     steps:
-      - name: Runner info + swap
-        continue-on-error: true
+      - name: Runner info
         run: |
-          set +e
           echo "nproc=$(nproc)"
           free -m
           df -h
-          echo "runner=${RUNNER_NAME:-unknown}"
+          echo "runner=${{ runner.name }}"
+      - name: Safe swap
+        continue-on-error: true
+        run: |
+          set +e
           avail_kb=$(df -k / | awk 'NR==2 {print $4}')
           if [ "${avail_kb:-0}" -gt 20971520 ] && [ ! -f /mnt/extra.swap ]; then
             target=/mnt/extra.swap
@@ -669,48 +574,43 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: harness
-      - name: Checkout lista-dao/moolah
-        run: |
-          set -e
-          git clone --recurse-submodules --depth 1 https://github.com/lista-dao/moolah.git moolah
-      - name: Download build artifact
-        uses: actions/download-artifact@v4
+      - uses: actions/checkout@v4
         with:
-          name: moolah-build
-          path: moolah
+          repository: lidofinance/lend-irm
+          path: lend-irm
+          submodules: recursive
+      - name: Checkout lido harness repo
+        run: git clone --depth 1 https://github.com/ZuckyEU/lido-lend-medusa-fuzzing.git lido-harness
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@v1
         with:
-          version: stable
+          version: v1.8.3
       - name: Install Halmos
         run: |
-          set -e
-          python3 -m pip install --upgrade pip >/dev/null 2>&1
-          python3 -m pip install halmos >/dev/null 2>&1
-      - name: Install node deps for submodules
-        working-directory: moolah
+          python3 -m venv "$HOME/.halmos-venv"
+          "$HOME/.halmos-venv/bin/pip" install --upgrade pip >/dev/null 2>&1
+          "$HOME/.halmos-venv/bin/pip" install halmos >/dev/null 2>&1
+          echo "$HOME/.halmos-venv/bin" >> "$GITHUB_PATH"
+      - name: Overlay Halmos test
+        working-directory: lend-irm
         run: |
           set -e
-          if [ -f lib/lista-dao-contracts.git/package.json ]; then (cd lib/lista-dao-contracts.git && npm install --ignore-scripts --legacy-peer-deps >/dev/null 2>&1); fi
-          if [ -f package.json ]; then npm install --ignore-scripts --legacy-peer-deps >/dev/null 2>&1 || true; fi
-      - name: Overlay harness
-        run: |
-          set -e
-          mkdir -p moolah/test/fuzz
-          cp -r harness/test/fuzz/* moolah/test/fuzz/
-      - name: Run Halmos
-        working-directory: moolah
+          forge install a16z/halmos-cheatcodes --no-commit >/tmp/forge-install.log 2>&1
+          mkdir -p test/halmos
+          cp ../lido-harness/test/halmos/LendIrmHalmos.t.sol test/halmos/LendIrmHalmos.t.sol
+          if ! grep -q "halmos-cheatcodes" remappings.txt 2>/dev/null; then echo "halmos-cheatcodes/=lib/halmos-cheatcodes/src/" >> remappings.txt; fi
+      - name: Run halmos control
+        id: run_tool
+        working-directory: lend-irm
+        env:
+          HALMOS_ALLOW_DOWNLOAD: "1"
         run: |
           set +e
-          bash ../harness/scripts/run_tool.sh --mode halmos --log halmos-math.full.log -- bash -c 'timeout 20m halmos --function check_ --contract SharesMathHalmos --root . --solver-timeout-assertion 300 --build-command /usr/bin/true || true; echo "===HALMOS_SPLIT==="; timeout 20m halmos --function check_ --contract LiquidationMathHalmos --root . --solver-timeout-assertion 300 --build-command /usr/bin/true || true' | tee /tmp/halmos.counts
-          status=$?
-          echo "status=$status" > /tmp/halmos.status
-          exit $status
-      - name: Persist halmos counts
-        if: always()
-        run: |
-          if [ ! -f /tmp/halmos.counts ]; then echo "failed=1" > /tmp/halmos.counts; fi
-          cp /tmp/halmos.counts "$GITHUB_WORKSPACE/halmos.counts" || true
+          export PATH="$HOME/.halmos-venv/bin:$PATH"
+          bash ../harness/scripts/run_tool.sh --mode halmos --log /tmp/halmos-control.full.log -- timeout 30m halmos --solver cvc5-int --contract LendIrmHalmosTest --loop 3 --solver-timeout-assertion 120000 --solver-timeout-branching 120000 | tee /tmp/tool.counts
+          st=${PIPESTATUS[0]}
+          echo "status=$st" > /tmp/tool.status
+          exit $st
       - name: Push results to private repo
         if: always()
         env:
@@ -724,18 +624,18 @@ jobs:
           TMPDIR="$(mktemp -d)"
           export GIT_SSH_COMMAND="ssh -o StrictHostKeyChecking=yes"
           git clone git@github.com:ZuckyEU/lista-moolah-results.git "$TMPDIR/results" >/dev/null 2>&1
-          DEST="$TMPDIR/results/runs/${{ github.run_id }}/halmos-math"
+          DEST="$TMPDIR/results/runs/${{ github.run_id }}/halmos-control"
           mkdir -p "$DEST"
-          cp -f "$GITHUB_WORKSPACE/moolah/halmos-math.full.log" "$DEST/" 2>/dev/null || true
-          find "$GITHUB_WORKSPACE/moolah" -maxdepth 4 -type f \( -name '*repro*' -o -name '*crash*' \) -exec cp -f {} "$DEST/" \; 2>/dev/null || true
-          COUNTS="failed=1"
-          if [ -f "$GITHUB_WORKSPACE/halmos.counts" ]; then COUNTS="$(cat "$GITHUB_WORKSPACE/halmos.counts" | tail -n 1)"; fi
+          cp -f /tmp/halmos-control.full.log "$DEST/" 2>/dev/null || true
+          cp -f /tmp/tool.counts "$DEST/counts.txt" 2>/dev/null || true
+          COUNTS="tool=halmos tests=0 passed=0 failed=0 calls=0 timeouts=0 JOB_VALID=no reason=no_summary"
+          if [ -f /tmp/tool.counts ]; then COUNTS="$(tail -n 1 /tmp/tool.counts)"; fi
           printf '%s\n' "$COUNTS" > "$DEST/RESULT.md"
           cd "$TMPDIR/results"
           git config user.email "actions@github.invalid"
           git config user.name "github-actions"
           git add -A
-          git commit -m "results: halmos-math ${{ github.run_id }}" >/dev/null 2>&1 || true
+          git commit -m "results: halmos-control ${{ github.run_id }}" >/dev/null 2>&1 || true
           ok=0
           for i in 1 2 3; do
             if git push origin HEAD >/dev/null 2>&1; then ok=1; break; fi
@@ -744,3 +644,358 @@ jobs:
           done
           ssh-agent -k >/dev/null 2>&1 || true
           if [ "$ok" -ne 1 ]; then echo "push failed"; exit 1; fi
+
+  slither-control:
+    name: Slither control (lend-irm)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    needs: leakcheck
+    if: ${{ needs.leakcheck.result == 'success' && github.event.inputs.mode == 'tools' }}
+    steps:
+      - name: Runner info
+        run: |
+          echo "nproc=$(nproc)"
+          free -m
+          df -h
+          echo "runner=${{ runner.name }}"
+      - name: Safe swap
+        continue-on-error: true
+        run: |
+          set +e
+          avail_kb=$(df -k / | awk 'NR==2 {print $4}')
+          if [ "${avail_kb:-0}" -gt 20971520 ] && [ ! -f /mnt/extra.swap ]; then
+            target=/mnt/extra.swap
+            if ! sudo touch /mnt/.swaptest >/dev/null 2>&1; then target=/extra.swap; else sudo rm -f /mnt/.swaptest >/dev/null 2>&1 || true; fi
+            sudo fallocate -l 4G "$target" >/dev/null 2>&1 || true
+            sudo chmod 600 "$target" >/dev/null 2>&1 || true
+            sudo mkswap "$target" >/dev/null 2>&1 || true
+            sudo swapon "$target" >/dev/null 2>&1 || true
+          fi
+          exit 0
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+      - uses: actions/checkout@v4
+        with:
+          repository: lidofinance/lend-irm
+          path: lend-irm
+          submodules: recursive
+      - name: Install Foundry
+        uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.8.3
+      - name: Install Slither
+        run: |
+          python3 -m venv "$HOME/.slither-venv"
+          "$HOME/.slither-venv/bin/pip" install --upgrade pip >/dev/null 2>&1
+          "$HOME/.slither-venv/bin/pip" install slither-analyzer crytic-compile==0.4.2 >/dev/null 2>&1
+          echo "$HOME/.slither-venv/bin" >> "$GITHUB_PATH"
+      - name: Run slither control
+        id: run_tool
+        working-directory: lend-irm
+        run: |
+          set +e
+          export PATH="$HOME/.slither-venv/bin:$PATH"
+          timeout 15m slither src/ --compile-force-framework foundry --filter-paths "lib/|test/" --json /tmp/slither.json > /tmp/slither-control.full.log 2>&1
+          st=$?
+          FINDINGS=0
+          if [ -f /tmp/slither.json ]; then
+            FINDINGS=$(python3 -c "import json; d=json.load(open('/tmp/slither.json')); print(len((d.get('results') or {}).get('detectors') or []))" 2>/dev/null || echo 0)
+          fi
+          JOB_VALID=no
+          if [ -f /tmp/slither.json ] && [ "$st" -eq 0 -o "$st" -eq 255 ]; then JOB_VALID=yes; fi
+          echo "tool=slither findings=$FINDINGS JOB_VALID=$JOB_VALID" | tee /tmp/tool.counts
+          exit 0
+      - name: Push results to private repo
+        if: always()
+        env:
+          RESULTS_DEPLOY_KEY: ${{ secrets.RESULTS_DEPLOY_KEY }}
+        run: |
+          set -e
+          mkdir -p ~/.ssh
+          ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null || true
+          eval "$(ssh-agent -s)" >/dev/null
+          printf '%s\n' "$RESULTS_DEPLOY_KEY" | ssh-add - >/dev/null 2>&1
+          TMPDIR="$(mktemp -d)"
+          export GIT_SSH_COMMAND="ssh -o StrictHostKeyChecking=yes"
+          git clone git@github.com:ZuckyEU/lista-moolah-results.git "$TMPDIR/results" >/dev/null 2>&1
+          DEST="$TMPDIR/results/runs/${{ github.run_id }}/slither-control"
+          mkdir -p "$DEST"
+          cp -f /tmp/slither-control.full.log "$DEST/" 2>/dev/null || true
+          cp -f /tmp/slither.json "$DEST/" 2>/dev/null || true
+          cp -f /tmp/tool.counts "$DEST/counts.txt" 2>/dev/null || true
+          COUNTS="tool=slither findings=0 JOB_VALID=no"
+          if [ -f /tmp/tool.counts ]; then COUNTS="$(tail -n 1 /tmp/tool.counts)"; fi
+          printf '%s\n' "$COUNTS" > "$DEST/RESULT.md"
+          cd "$TMPDIR/results"
+          git config user.email "actions@github.invalid"
+          git config user.name "github-actions"
+          git add -A
+          git commit -m "results: slither-control ${{ github.run_id }}" >/dev/null 2>&1 || true
+          ok=0
+          for i in 1 2 3; do
+            if git push origin HEAD >/dev/null 2>&1; then ok=1; break; fi
+            sleep 2
+            git pull --rebase origin main >/dev/null 2>&1 || git pull --rebase origin master >/dev/null 2>&1 || true
+          done
+          ssh-agent -k >/dev/null 2>&1 || true
+          if [ "$ok" -ne 1 ]; then echo "push failed"; exit 1; fi
+
+  wake-control:
+    name: Wake control (lend-irm)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    needs: leakcheck
+    if: ${{ needs.leakcheck.result == 'success' && github.event.inputs.mode == 'tools' }}
+    steps:
+      - name: Runner info
+        run: |
+          echo "nproc=$(nproc)"
+          free -m
+          df -h
+          echo "runner=${{ runner.name }}"
+      - name: Safe swap
+        continue-on-error: true
+        run: |
+          set +e
+          avail_kb=$(df -k / | awk 'NR==2 {print $4}')
+          if [ "${avail_kb:-0}" -gt 20971520 ] && [ ! -f /mnt/extra.swap ]; then
+            target=/mnt/extra.swap
+            if ! sudo touch /mnt/.swaptest >/dev/null 2>&1; then target=/extra.swap; else sudo rm -f /mnt/.swaptest >/dev/null 2>&1 || true; fi
+            sudo fallocate -l 4G "$target" >/dev/null 2>&1 || true
+            sudo chmod 600 "$target" >/dev/null 2>&1 || true
+            sudo mkswap "$target" >/dev/null 2>&1 || true
+            sudo swapon "$target" >/dev/null 2>&1 || true
+          fi
+          exit 0
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+      - uses: actions/checkout@v4
+        with:
+          repository: lidofinance/lend-irm
+          path: lend-irm
+          submodules: recursive
+      - name: Install Foundry
+        uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.8.3
+      - name: Install Wake
+        run: |
+          python3 -m venv "$HOME/.wake-venv"
+          "$HOME/.wake-venv/bin/pip" install --upgrade pip >/dev/null 2>&1
+          "$HOME/.wake-venv/bin/pip" install eth-wake >/dev/null 2>&1
+          echo "$HOME/.wake-venv/bin" >> "$GITHUB_PATH"
+      - name: Run wake control
+        id: run_tool
+        working-directory: lend-irm
+        run: |
+          set +e
+          export PATH="$HOME/.wake-venv/bin:$PATH"
+          timeout 15m wake detect all src/ > /tmp/wake-control.full.log 2>&1
+          st=$?
+          FINDINGS=$(grep -Eo '[0-9]+ (warning|error|info|finding)s?' /tmp/wake-control.full.log | head -n 1 | grep -Eo '[0-9]+' || echo 0)
+          JOB_VALID=no
+          if [ $st -eq 0 ] || [ -s /tmp/wake-control.full.log ]; then JOB_VALID=yes; fi
+          echo "tool=wake findings=$FINDINGS JOB_VALID=$JOB_VALID" | tee /tmp/tool.counts
+          exit 0
+      - name: Push results to private repo
+        if: always()
+        env:
+          RESULTS_DEPLOY_KEY: ${{ secrets.RESULTS_DEPLOY_KEY }}
+        run: |
+          set -e
+          mkdir -p ~/.ssh
+          ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null || true
+          eval "$(ssh-agent -s)" >/dev/null
+          printf '%s\n' "$RESULTS_DEPLOY_KEY" | ssh-add - >/dev/null 2>&1
+          TMPDIR="$(mktemp -d)"
+          export GIT_SSH_COMMAND="ssh -o StrictHostKeyChecking=yes"
+          git clone git@github.com:ZuckyEU/lista-moolah-results.git "$TMPDIR/results" >/dev/null 2>&1
+          DEST="$TMPDIR/results/runs/${{ github.run_id }}/wake-control"
+          mkdir -p "$DEST"
+          cp -f /tmp/wake-control.full.log "$DEST/" 2>/dev/null || true
+          cp -f /tmp/tool.counts "$DEST/counts.txt" 2>/dev/null || true
+          COUNTS="tool=wake findings=0 JOB_VALID=no"
+          if [ -f /tmp/tool.counts ]; then COUNTS="$(tail -n 1 /tmp/tool.counts)"; fi
+          printf '%s\n' "$COUNTS" > "$DEST/RESULT.md"
+          cd "$TMPDIR/results"
+          git config user.email "actions@github.invalid"
+          git config user.name "github-actions"
+          git add -A
+          git commit -m "results: wake-control ${{ github.run_id }}" >/dev/null 2>&1 || true
+          ok=0
+          for i in 1 2 3; do
+            if git push origin HEAD >/dev/null 2>&1; then ok=1; break; fi
+            sleep 2
+            git pull --rebase origin main >/dev/null 2>&1 || git pull --rebase origin master >/dev/null 2>&1 || true
+          done
+          ssh-agent -k >/dev/null 2>&1 || true
+          if [ "$ok" -ne 1 ]; then echo "push failed"; exit 1; fi
+
+  models-test:
+    name: GitHub Models test
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    needs: leakcheck
+    if: ${{ needs.leakcheck.result == 'success' && github.event.inputs.mode == 'tools' }}
+    permissions:
+      contents: read
+      models: read
+    steps:
+      - name: Runner info
+        run: |
+          echo "nproc=$(nproc)"
+          free -m
+          df -h
+          echo "runner=${{ runner.name }}"
+      - name: Test GitHub Models
+        env:
+          GH_MODELS_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.error
+
+          token = os.environ.get('GH_MODELS_TOKEN','')
+          headers = {
+              'Accept': 'application/vnd.github+json',
+              'Authorization': f'Bearer {token}',
+              'X-GitHub-Api-Version': '2022-11-28',
+              'User-Agent': 'lista-fuzzing-control'
+          }
+
+          def safe_print(msg):
+              print(msg, flush=True)
+
+          def main():
+              # 1) catalog
+              try:
+                  req = urllib.request.Request('https://models.github.ai/catalog/models', headers=headers)
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      status = r.status
+                      body = r.read().decode('utf-8', errors='replace')
+                  data = json.loads(body)
+                  models = data if isinstance(data, list) else data.get('models') or data.get('data') or []
+                  ids = []
+                  for m in models[:15]:
+                      mid = m.get('id') or m.get('name') or ''
+                      limit = None
+                      for k in ['max_input_tokens','maxInputTokens','input_token_limit','context_window','contextWindow','limits']:
+                          if k in m and m[k] is not None:
+                              limit = m[k]
+                              break
+                      if isinstance(limit, dict):
+                          limit = limit.get('max_input_tokens') or limit.get('input') or limit
+                      if mid:
+                          ids.append((mid, limit))
+                  safe_print(f"catalog_status={status}")
+                  safe_print(f"catalog_models={len(models)}")
+                  for mid, limit in ids:
+                      if limit is None:
+                          safe_print(f"model_id={mid}")
+                      else:
+                          safe_print(f"model_id={mid} max_input={limit}")
+              except Exception:
+                  safe_print("catalog_status=error")
+                  safe_print("catalog_models=0")
+
+              # 2) chat completion
+              def do_chat(model_id):
+                  payload = {
+                      'model': model_id,
+                      'messages': [{'role':'user','content':'Reply with exactly: OK'}],
+                      'max_tokens': 5,
+                      'temperature': 0
+                  }
+                  req = urllib.request.Request(
+                      'https://models.github.ai/inference/chat/completions',
+                      data=json.dumps(payload).encode('utf-8'),
+                      headers={**headers, 'Content-Type': 'application/json'},
+                      method='POST'
+                  )
+                  try:
+                      with urllib.request.urlopen(req, timeout=60) as r:
+                          status = r.status
+                          ct = r.headers.get('content-type','')
+                          rl = {k:v for k,v in r.headers.items() if k.lower().startswith('x-ratelimit')}
+                          body = r.read().decode('utf-8', errors='replace')
+                  except urllib.error.HTTPError as e:
+                      status = e.code
+                      ct = e.headers.get('content-type','') if e.headers else ''
+                      rl = {k:v for k,v in (e.headers.items() if e.headers else []) if k.lower().startswith('x-ratelimit')}
+                      body = e.read().decode('utf-8', errors='replace') if hasattr(e,'read') else ''
+                  except Exception:
+                      return None
+                  valid = 'no'
+                  try:
+                      j = json.loads(body)
+                      if isinstance(j, dict) and ('choices' in j or 'error' in j):
+                          valid = 'yes'
+                  except Exception:
+                      valid = 'no'
+                  return {'model': model_id, 'status': status, 'content_type': ct, 'valid_openai_json': valid, 'rate_limits': rl}
+
+              res = do_chat('openai/gpt-4.1')
+              if res is None or (isinstance(res.get('status'), int) and res['status'] >= 400):
+                  res2 = do_chat('openai/gpt-4.1-mini')
+                  res = res2 if res2 is not None else res
+              if res is None:
+                  safe_print('model_id=none http_status=error content_type=none valid_openai_json=no')
+                  safe_print('models_test=fail reason=E9')
+                  return
+              safe_print(f"model_id={res['model']} http_status={res['status']} content-type={res['content_type']} valid_openai_json={res['valid_openai_json']}")
+              for k,v in res.get('rate_limits',{}).items():
+                  safe_print(f"rate_limit {k}: {v}")
+              ok = (res.get('status') == 200 and res.get('valid_openai_json') == 'yes')
+              safe_print('models_test=pass reason=ok' if ok else f"models_test=fail reason=E10")
+
+          if __name__ == '__main__':
+              main()
+          PY
+          exit 0
+
+  echidna-lend-markets-note:
+    name: Echidna lend-markets note
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    needs: leakcheck
+    if: ${{ needs.leakcheck.result == 'success' && github.event.inputs.mode == 'tools' }}
+    steps:
+      - name: Runner info
+        run: |
+          echo "nproc=$(nproc)"
+          free -m
+          df -h
+          echo "runner=${{ runner.name }}"
+      - name: Record skip note
+        env:
+          RESULTS_DEPLOY_KEY: ${{ secrets.RESULTS_DEPLOY_KEY }}
+        run: |
+          set -e
+          mkdir -p /tmp/note
+          printf '%s\n' "echidna-lend-markets: SKIPPED, hevm internal error on Morpho-style markets" > /tmp/note/NOTE.txt
+          mkdir -p ~/.ssh
+          ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null || true
+          eval "$(ssh-agent -s)" >/dev/null
+          printf '%s\n' "$RESULTS_DEPLOY_KEY" | ssh-add - >/dev/null 2>&1
+          TMPDIR="$(mktemp -d)"
+          export GIT_SSH_COMMAND="ssh -o StrictHostKeyChecking=yes"
+          git clone git@github.com:ZuckyEU/lista-moolah-results.git "$TMPDIR/results" >/dev/null 2>&1
+          DEST="$TMPDIR/results/runs/${{ github.run_id }}/echidna-lend-markets"
+          mkdir -p "$DEST"
+          cp -f /tmp/note/NOTE.txt "$DEST/NOTE.txt"
+          cd "$TMPDIR/results"
+          git config user.email "actions@github.invalid"
+          git config user.name "github-actions"
+          git add -A
+          git commit -m "results: echidna-lend-markets-skip ${{ github.run_id }}" >/dev/null 2>&1 || true
+          ok=0
+          for i in 1 2 3; do
+            if git push origin HEAD >/dev/null 2>&1; then ok=1; break; fi
+            sleep 2
+            git pull --rebase origin main >/dev/null 2>&1 || git pull --rebase origin master >/dev/null 2>&1 || true
+          done
+          ssh-agent -k >/dev/null 2>&1 || true
+          if [ "$ok" -ne 1 ]; then echo "push failed"; exit 1; fi
+          echo "note=recorded"
