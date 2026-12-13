@@ -1,0 +1,31 @@
+property_synthetic_01(uint256): passing
+property_synthetic_02(uint256,uint256): passing
+property_synthetic_03(uint256): passing
+property_synthetic_04(uint256,uint256,uint256): passing
+property_synthetic_05(uint256): passing
+property_synthetic_06(uint256,uint256): passing
+property_synthetic_07(uint256): passing
+property_synthetic_08(uint256,uint256,uint256): passing
+property_synthetic_09(uint256): passing
+property_synthetic_10(uint256,uint256): passing
+property_synthetic_11(uint256): passing
+assert_synthetic_12(uint256): passing
+property_synthetic_13(uint256,uint256): passing
+property_synthetic_14(uint256): passing
+property_synthetic_15(uint256,uint256,uint256): passing
+property_synthetic_16(uint256): passing
+assert_synthetic_17(uint256): passing
+property_synthetic_18(uint256): passing
+property_synthetic_19(uint256,uint256): passing
+property_synthetic_20(uint256): passing
+assert_synthetic_21(uint256,uint256): passing
+property_synthetic_22(uint256): passing
+property_synthetic_23(uint256): passing
+property_synthetic_24(uint256): passing
+AssertionFailed(..): passing
+
+Unique instructions: 100
+Unique codehashes: 1
+Corpus size: 4
+Seed: 12345
+Total calls: 866101
