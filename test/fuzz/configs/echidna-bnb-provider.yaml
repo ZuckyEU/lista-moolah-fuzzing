@@ -1,0 +1,9 @@
+testMode: assertion
+testLimit: 1000000000
+timeout: __FUZZ_SECONDS__
+seqLen: 100
+shrinkLimit: 5000
+corpusDir: echidna-corpus
+coverage: true
+balanceContract: 1000000000000000000000000
+cryticArgs: ["--foundry-out-directory", "out", "--ignore-compile"]
