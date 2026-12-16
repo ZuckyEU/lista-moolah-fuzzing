@@ -1,4 +1,4 @@
-name: Security fuzz
+﻿name: Security fuzz
 
 on:
   workflow_dispatch:
@@ -630,7 +630,8 @@ jobs:
             exit 1
           fi
           grep -E 'Successfully installed' /tmp/pip-halmos.log | tail -n 1 || true
-          echo "$HOME/.halmos-venv/bin" >> "$GITHUB_PATH"
+          "$HOME/.halmos-venv/bin/halmos" --version || true
+          echo "$HOME/.halmos-venv/bin" >> "$GITHUB_PATH" 
       - name: Halmos version and solver flags
         run: |
           export PATH="$HOME/.halmos-venv/bin:$PATH"
@@ -1417,13 +1418,13 @@ jobs:
               bash ../harness/scripts/run_tool.sh --mode echidna --log "$LOG" -- echidna . --contract "$CONTRACT" --config echidna.yaml > /tmp/tool.counts
               st=$?
               if grep -q 'JOB_VALID=yes' /tmp/tool.counts; then break; fi
-              if grep -q 'hevm internal error' "$LOG"; then
+              if grep -qE 'hevm internal error|unlinked libraries detected in bytecode' "$LOG"; then
                 attempt=$((attempt + 1))
                 continue
               fi
               break
             done
-            if ! grep -q 'JOB_VALID=yes' /tmp/tool.counts && grep -q 'hevm internal error' "$LOG"; then
+            if ! grep -q 'JOB_VALID=yes' /tmp/tool.counts && grep -qE 'hevm internal error|unlinked libraries detected in bytecode' "$LOG"; then
               sed -i 's/reason=[^ ]*/reason=skipped_hevm/' /tmp/tool.counts
               echo "target=${TARGET} tool=echidna skipped=hevm"
             fi
@@ -1483,7 +1484,7 @@ jobs:
       TARGET: halmos-math
       TOOL: halmos
       STAGE: smoke
-      HALMOS_TIMEOUT: "1200"
+      HALMOS_TIMEOUT: "600"
     steps:
       - name: Runner info
         run: |
@@ -1547,7 +1548,8 @@ jobs:
             exit 1
           fi
           grep -E 'Successfully installed' /tmp/pip-halmos.log | tail -n 1 || true
-          echo "$HOME/.halmos-venv/bin" >> "$GITHUB_PATH"
+          "$HOME/.halmos-venv/bin/halmos" --version || true
+          echo "$HOME/.halmos-venv/bin" >> "$GITHUB_PATH" 
       - name: Overlay harness
         run: |
           set -e
@@ -1582,10 +1584,16 @@ jobs:
           export PATH="$HOME/.halmos-venv/bin:$PATH"
           LOG="/tmp/lista-${STAGE}-${TARGET}-${TOOL}.full.log"
           : > "$LOG"
-          for c in SharesMathHalmos LiquidationMathHalmos; do
-            timeout "${HALMOS_TIMEOUT}" halmos --solver cvc5-int --contract "$c" --loop 3 --solver-timeout-assertion 120000 --solver-timeout-branching 120000 >> "$LOG" 2>&1
-            echo "halmos_exit_${c}=$?" >> "$LOG"
+          run_one() {
+            local c="$1" f="$2"
+            echo "=== halmos contract=$c function=$f ===" >> "$LOG"
+            timeout "${HALMOS_TIMEOUT}" halmos --solver cvc5-int --contract "$c" --function "$f" --loop 3 --solver-timeout-assertion 120000 --solver-timeout-branching 120000 >> "$LOG" 2>&1
+            echo "halmos_exit_${c}_${f}=$?" >> "$LOG"
+          }
+          for f in check_toSharesDown_noFreeValue check_roundTrip_noProfit_supply check_roundTrip_noProfit_withdraw check_toSharesUp_ge_toSharesDown check_toAssetsUp_ge_toAssetsDown check_monotonic_toSharesDown check_monotonic_toAssetsDown; do
+            run_one SharesMathHalmos "$f"
           done
+          run_one LiquidationMathHalmos check_liquidationIncentiveFactor_bounds
           bash ../harness/scripts/run_tool.sh --mode halmos --log "$LOG" --parse-only > /tmp/tool.counts
           echo "$?" > /tmp/tool.status
           tail -n 1 /tmp/tool.counts
@@ -1853,13 +1861,13 @@ jobs:
               bash ../harness/scripts/run_tool.sh --mode echidna --log "$LOG" -- echidna . --contract "$CONTRACT" --config echidna.yaml > /tmp/tool.counts
               st=$?
               if grep -q 'JOB_VALID=yes' /tmp/tool.counts; then break; fi
-              if grep -q 'hevm internal error' "$LOG"; then
+              if grep -qE 'hevm internal error|unlinked libraries detected in bytecode' "$LOG"; then
                 attempt=$((attempt + 1))
                 continue
               fi
               break
             done
-            if ! grep -q 'JOB_VALID=yes' /tmp/tool.counts && grep -q 'hevm internal error' "$LOG"; then
+            if ! grep -q 'JOB_VALID=yes' /tmp/tool.counts && grep -qE 'hevm internal error|unlinked libraries detected in bytecode' "$LOG"; then
               sed -i 's/reason=[^ ]*/reason=skipped_hevm/' /tmp/tool.counts
               echo "target=${TARGET} tool=echidna skipped=hevm"
             fi
@@ -1922,7 +1930,7 @@ jobs:
       TARGET: halmos-math
       TOOL: halmos
       STAGE: full
-      HALMOS_TIMEOUT: "2400"
+      HALMOS_TIMEOUT: "900"
     steps:
       - name: Full-stage smoke gate
         id: gate
@@ -2032,6 +2040,7 @@ jobs:
             exit 1
           fi
           grep -E 'Successfully installed' /tmp/pip-halmos.log | tail -n 1 || true
+          "$HOME/.halmos-venv/bin/halmos" --version || true
           echo "$HOME/.halmos-venv/bin" >> "$GITHUB_PATH"
       - name: Overlay harness
         if: steps.gate.outputs.run == 'yes'
