@@ -1401,9 +1401,8 @@ jobs:
           fi
           exit 0
       - name: Run target
-        if: steps.gate.outputs.run == 'yes'
         id: run_tool
-        if: steps.build.outputs.compile_failed != 'yes'
+        if: steps.gate.outputs.run == 'yes' && steps.build.outputs.compile_failed != 'yes'
         working-directory: moolah
         run: |
           set +e
@@ -1818,7 +1817,6 @@ jobs:
             sed -i "s/__FUZZ_SECONDS__/${FUZZ_SECONDS}/" moolah/echidna.yaml
           fi
       - name: Build target
-        if: steps.gate.outputs.run == 'yes'
         id: build
         if: steps.gate.outputs.run == 'yes'
         working-directory: moolah
@@ -1839,7 +1837,6 @@ jobs:
           fi
           exit 0
       - name: Run target
-        if: steps.gate.outputs.run == 'yes'
         id: run_tool
         if: steps.gate.outputs.run == 'yes' && steps.build.outputs.compile_failed != 'yes'
         working-directory: moolah
