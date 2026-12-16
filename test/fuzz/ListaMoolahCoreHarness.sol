@@ -397,8 +397,8 @@ contract ListaMoolahCoreHarness {
             liquidator.liquidate(params, address(borrower), seized, repaidShares);
         _recordLiquidation(seizedOut, repaidOut, price);
 
-        Position memory after = moolah.position(marketId, address(borrower));
-        if (after.collateral == 0) {
+        Position memory positionAfter = moolah.position(marketId, address(borrower));
+        if (positionAfter.collateral == 0) {
             _checkBadDebt(marketBefore, repaidOut);
         }
         _checkInvariants();

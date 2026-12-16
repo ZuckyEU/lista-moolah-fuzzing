@@ -232,7 +232,7 @@ contract ListaPublicLiquidatorHarness {
                 (address(this), address(this), address(this))
             )
         );
-        liquidator = PublicLiquidator(address(liquidatorProxy));
+        liquidator = PublicLiquidator(payable(address(liquidatorProxy)));
 
         pair = new ListaPLPair(loanToken, collateralToken);
         smartProvider = new ListaPLSmartProvider(loanToken, collateralToken);
