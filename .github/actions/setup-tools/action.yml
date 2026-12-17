@@ -30,7 +30,8 @@ runs:
         mkdir -p "$HOME/.local/bin"
         curl -L "https://github.com/crytic/medusa/releases/download/v1.5.1/medusa-linux-x64.tar.gz" -o /tmp/medusa.tar.gz
         tar -xzf /tmp/medusa.tar.gz -C /tmp
-        MEDUSA_BIN="$(find /tmp -type f -name medusa | head -n 1)"
+        MEDUSA_BIN="$(find /tmp -maxdepth 4 -type f -name medusa 2>/dev/null | head -n 1 || true)"
+        if [ -z "$MEDUSA_BIN" ]; then echo "setup_failed tool=medusa"; exit 1; fi
         chmod +x "$MEDUSA_BIN" && mv "$MEDUSA_BIN" "$HOME/.local/bin/medusa"
         echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
@@ -56,7 +57,8 @@ runs:
         mkdir -p "$HOME/.local/bin"
         curl -L "https://github.com/crytic/echidna/releases/download/v2.2.7/echidna-2.2.7-x86_64-linux.tar.gz" -o /tmp/echidna.tar.gz
         tar -xzf /tmp/echidna.tar.gz -C /tmp
-        ECHIDNA_BIN="$(find /tmp -type f -name echidna | head -n 1)"
+        ECHIDNA_BIN="$(find /tmp -maxdepth 4 -type f -name echidna 2>/dev/null | head -n 1 || true)"
+        if [ -z "$ECHIDNA_BIN" ]; then echo "setup_failed tool=echidna"; exit 1; fi
         chmod +x "$ECHIDNA_BIN" && mv "$ECHIDNA_BIN" "$HOME/.local/bin/echidna"
         echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
