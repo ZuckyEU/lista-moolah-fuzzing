@@ -63,7 +63,6 @@ jobs:
           path: harness
 
       - name: Parser selftest
-        if: steps.gate.outputs.run == 'yes'
         run: bash harness/scripts/parser_selftest.sh
       - name: Checkout lidofinance/lend-irm
         uses: actions/checkout@v4
@@ -75,25 +74,11 @@ jobs:
         run: |
           set -e
           git clone --depth 1 https://github.com/ZuckyEU/lido-lend-medusa-fuzzing.git lido-harness
-      - name: Install Foundry
-        if: steps.gate.outputs.run == 'yes'
-        uses: foundry-rs/foundry-toolchain@v1
+      - name: Setup tools
+        uses: ./harness/.github/actions/setup-tools
         with:
-          version: v1.8.3
-      - name: Install Medusa
-        run: |
-          mkdir -p "$HOME/.local/bin"
-          curl -L "https://github.com/crytic/medusa/releases/download/v1.5.1/medusa-linux-x64.tar.gz" -o /tmp/medusa.tar.gz
-          tar -xzf /tmp/medusa.tar.gz -C /tmp
-          MEDUSA_BIN="$(find /tmp -type f -name medusa | head -n 1)"
-          chmod +x "$MEDUSA_BIN" && mv "$MEDUSA_BIN" "$HOME/.local/bin/medusa"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - name: Install crytic-compile
-        run: |
-          python3 -m venv "$HOME/.medusa-venv"
-          "$HOME/.medusa-venv/bin/pip" install --upgrade pip >/dev/null 2>&1
-          "$HOME/.medusa-venv/bin/pip" install "crytic-compile==0.4.2" "slither-analyzer" "solc-select" >/dev/null 2>&1
-          echo "$HOME/.medusa-venv/bin" >> "$GITHUB_PATH"
+          foundry: 'true'
+          medusa: 'true'
       - name: Prepare canary target
         run: |
           set -e
@@ -388,7 +373,6 @@ jobs:
           "$HOME/.medusa-venv/bin/pip" install "crytic-compile==0.4.2" "slither-analyzer" "solc-select" >/dev/null 2>&1
           echo "$HOME/.medusa-venv/bin" >> "$GITHUB_PATH"
       - name: Overlay harness
-        if: steps.gate.outputs.run == 'yes'
         run: |
           mkdir -p lend-irm/test/medusa
           cp lido-harness/medusa-lend-irm.json lend-irm/medusa.json
@@ -617,21 +601,10 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install Halmos
-        run: |
-          set +e
-          python -m venv "$HOME/.halmos-venv"
-          "$HOME/.halmos-venv/bin/pip" install --upgrade pip > /tmp/pip-halmos.log 2>&1
-          "$HOME/.halmos-venv/bin/pip" install "halmos==0.3.3" >> /tmp/pip-halmos.log 2>&1
-          st=$?
-          if [ $st -ne 0 ]; then
-            echo "halmos_install=fail"
-            tail -n 15 /tmp/pip-halmos.log
-            exit 1
-          fi
-          grep -E 'Successfully installed' /tmp/pip-halmos.log | tail -n 1 || true
-          "$HOME/.halmos-venv/bin/halmos" --version || true
-          echo "$HOME/.halmos-venv/bin" >> "$GITHUB_PATH" 
+      - name: Setup tools
+        uses: ./harness/.github/actions/setup-tools
+        with:
+          halmos: 'true'
       - name: Halmos version and solver flags
         run: |
           export PATH="$HOME/.halmos-venv/bin:$PATH"
@@ -1336,39 +1309,13 @@ jobs:
           timeout 600s npm install --no-audit --no-fund --legacy-peer-deps --ignore-scripts > /tmp/npm-submodule.log 2>&1
           echo "npm_exit=$?" >> /tmp/npm-submodule.log
           exit 0
-      - name: Install Foundry
+      - name: Setup tools
         if: steps.gate.outputs.run == 'yes'
-        uses: foundry-rs/foundry-toolchain@v1
+        uses: ./harness/.github/actions/setup-tools
         with:
-          version: v1.8.3
-      - name: Install Medusa
-        if: steps.gate.outputs.run == 'yes' && (matrix.tool == 'medusa')
-        run: |
-          set -e
-          mkdir -p "$HOME/.local/bin"
-          curl -sSL "https://github.com/crytic/medusa/releases/download/v1.5.1/medusa-linux-x64.tar.gz" -o /tmp/medusa.tar.gz
-          tar -xzf /tmp/medusa.tar.gz -C /tmp
-          MEDUSA_BIN="$(find /tmp -type f -name medusa | head -n 1)"
-          chmod +x "$MEDUSA_BIN" && mv "$MEDUSA_BIN" "$HOME/.local/bin/medusa"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          python3 -m venv "$HOME/medusa-venv"
-          "$HOME/medusa-venv/bin/pip" install --quiet --upgrade pip
-          "$HOME/medusa-venv/bin/pip" install --quiet "crytic-compile==0.4.2"
-          echo "$HOME/medusa-venv/bin" >> "$GITHUB_PATH"
-      - name: Install Echidna
-        if: steps.gate.outputs.run == 'yes' && (matrix.tool == 'echidna')
-        run: |
-          set -e
-          mkdir -p "$HOME/.local/bin"
-          curl -sSL "https://github.com/crytic/echidna/releases/download/v2.2.7/echidna-2.2.7-x86_64-linux.tar.gz" -o /tmp/echidna.tar.gz
-          tar -xzf /tmp/echidna.tar.gz -C /tmp
-          ECHIDNA_BIN="$(find /tmp -type f -name echidna | head -n 1)"
-          chmod +x "$ECHIDNA_BIN" && mv "$ECHIDNA_BIN" "$HOME/.local/bin/echidna"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          python3 -m venv "$HOME/echidna-venv"
-          "$HOME/echidna-venv/bin/pip" install --quiet --upgrade pip
-          "$HOME/echidna-venv/bin/pip" install --quiet "crytic-compile==0.4.2"
-          echo "$HOME/echidna-venv/bin" >> "$GITHUB_PATH"
+          foundry: 'true'
+          medusa: ${{ matrix.tool == 'medusa' }}
+          echidna: ${{ matrix.tool == 'echidna' }}
       - name: Overlay harness
         if: steps.gate.outputs.run == 'yes'
         run: |
@@ -1535,21 +1482,10 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install Halmos
-        run: |
-          set +e
-          python -m venv "$HOME/.halmos-venv"
-          "$HOME/.halmos-venv/bin/pip" install --upgrade pip > /tmp/pip-halmos.log 2>&1
-          "$HOME/.halmos-venv/bin/pip" install "halmos==0.3.3" >> /tmp/pip-halmos.log 2>&1
-          st=$?
-          if [ $st -ne 0 ]; then
-            echo "halmos_install=fail"
-            tail -n 15 /tmp/pip-halmos.log
-            exit 1
-          fi
-          grep -E 'Successfully installed' /tmp/pip-halmos.log | tail -n 1 || true
-          "$HOME/.halmos-venv/bin/halmos" --version || true
-          echo "$HOME/.halmos-venv/bin" >> "$GITHUB_PATH" 
+      - name: Setup tools
+        uses: ./harness/.github/actions/setup-tools
+        with:
+          halmos: 'true'
       - name: Overlay harness
         run: |
           set -e
@@ -1640,48 +1576,81 @@ jobs:
           if [ "$ok" -ne 1 ]; then echo "push failed"; exit 1; fi
           exit 0
 
+  lista-decide:
+    name: Lista decide full
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    needs: [lista-fuzz-smoke, lista-halmos-smoke]
+    if: ${{ always() && github.event.inputs.mode == 'lista-full' }}
+    outputs:
+      fuzz_matrix: ${{ steps.decide.outputs.fuzz_matrix }}
+      halmos_run: ${{ steps.decide.outputs.halmos_run }}
+    steps:
+      - name: Decide from smoke results
+        id: decide
+        env:
+          RESULTS_DEPLOY_KEY: ${{ secrets.RESULTS_DEPLOY_KEY }}
+          TARGETS: ${{ github.event.inputs.targets }}
+          TOOLS: ${{ github.event.inputs.tools }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -e
+          mkdir -p ~/.ssh
+          ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null || true
+          eval "$(ssh-agent -s)" >/dev/null
+          printf '%s\n' "$RESULTS_DEPLOY_KEY" | ssh-add - >/dev/null 2>&1
+          TMPDIR="$(mktemp -d)"
+          export GIT_SSH_COMMAND="ssh -o StrictHostKeyChecking=yes"
+          git clone --depth 1 git@github.com:ZuckyEU/lista-moolah-results.git "$TMPDIR/results" >/dev/null 2>&1
+          python3 - <<'PY'
+          import json, os
+          targets=[t.strip() for t in os.environ.get('TARGETS','').split(',') if t.strip()]
+          tools=[t.strip() for t in os.environ.get('TOOLS','').split(',') if t.strip()]
+          run=os.environ['RUN_ID']
+          base=f"os.environ.get('TMPDIR','')"
+          # TMPDIR not exported to python env directly; read from /tmp path via env
+          PY
+          # simpler bash decision
+          FUZZ='{"include":[]}'
+          HALMOS=no
+          build_inc() {
+            local t="$1" tool="$2" contract="$3" config="$4"
+            local r="$TMPDIR/results/runs/${RUN_ID}/smoke-${t}-${tool}/RESULT.md"
+            if [ -f "$r" ] && grep -q "JOB_VALID=yes" "$r" && ! grep -q "compile_failed=yes" "$r"; then
+              echo "$t $tool valid"
+              python3 -c "import json,sys; m=json.loads(sys.argv[1]); m['include'].append({'target':sys.argv[2],'tool':sys.argv[3],'contract':sys.argv[4],'config':sys.argv[5]}); print(json.dumps(m))" "$FUZZ" "$t" "$tool" "$contract" "$config" > /tmp/fm.json
+              FUZZ="$(cat /tmp/fm.json)"
+            else
+              echo "$t $tool not_run reason=no_valid_smoke"
+            fi
+          }
+          has_target() { echo ",${TARGETS}," | grep -q ",$1,"; }
+          has_tool() { echo ",${TOOLS}," | grep -q ",$1,"; }
+          if has_target moolah-core && has_tool medusa; then build_inc moolah-core medusa ListaMoolahCoreHarness.sol medusa-moolah-core.json; fi
+          if has_target moolah-core && has_tool echidna; then build_inc moolah-core echidna ListaMoolahCoreHarness.sol echidna-moolah-core.yaml; fi
+          if has_target public-liquidator && has_tool medusa; then build_inc public-liquidator medusa ListaPublicLiquidatorHarness.sol medusa-public-liquidator.json; fi
+          if has_target public-liquidator && has_tool echidna; then build_inc public-liquidator echidna ListaPublicLiquidatorHarness.sol echidna-public-liquidator.yaml; fi
+          if has_target bnb-provider && has_tool medusa; then build_inc bnb-provider medusa ListaBNBProviderHarness.sol medusa-bnb-provider.json; fi
+          if has_target bnb-provider && has_tool echidna; then build_inc bnb-provider echidna ListaBNBProviderHarness.sol echidna-bnb-provider.yaml; fi
+          if has_target slisbnb-provider && has_tool medusa; then build_inc slisbnb-provider medusa ListaSlisBNBProviderHarness.sol medusa-slisbnb-provider.json; fi
+          if has_target slisbnb-provider && has_tool echidna; then build_inc slisbnb-provider echidna ListaSlisBNBProviderHarness.sol echidna-slisbnb-provider.yaml; fi
+          if has_target halmos-math && has_tool halmos; then
+            r="$TMPDIR/results/runs/${RUN_ID}/smoke-halmos-math-halmos/RESULT.md"
+            if [ -f "$r" ] && grep -q "JOB_VALID=yes" "$r"; then HALMOS=yes; echo "halmos-math halmos valid"; else echo "halmos-math halmos not_run reason=no_valid_smoke"; fi
+          fi
+          echo "fuzz_matrix=$FUZZ" >> "$GITHUB_OUTPUT"
+          echo "halmos_run=$HALMOS" >> "$GITHUB_OUTPUT"
+          ssh-agent -k >/dev/null 2>&1 || true
+
   lista-fuzz-full:
     name: Lista full - ${{ matrix.target }} ${{ matrix.tool }}
     runs-on: ubuntu-22.04
     timeout-minutes: 200
-    needs: lista-fuzz-smoke
-    if: ${{ always() && github.event.inputs.mode == 'lista-full' }}
+    needs: [lista-fuzz-smoke, lista-decide]
+    if: ${{ always() && github.event.inputs.mode == 'lista-full' && needs.lista-decide.outputs.fuzz_matrix != '{"include":[]}' && needs.lista-decide.outputs.fuzz_matrix != '' }}
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - target: moolah-core
-            tool: medusa
-            harness: ListaMoolahCoreHarness.sol
-            contract: ListaMoolahCoreHarness
-          - target: moolah-core
-            tool: echidna
-            harness: ListaMoolahCoreHarness.sol
-            contract: ListaMoolahCoreHarness
-          - target: public-liquidator
-            tool: medusa
-            harness: ListaPublicLiquidatorHarness.sol
-            contract: ListaPublicLiquidatorHarness
-          - target: public-liquidator
-            tool: echidna
-            harness: ListaPublicLiquidatorHarness.sol
-            contract: ListaPublicLiquidatorHarness
-          - target: bnb-provider
-            tool: medusa
-            harness: ListaBNBProviderHarness.sol
-            contract: ListaBNBProviderHarness
-          - target: bnb-provider
-            tool: echidna
-            harness: ListaBNBProviderHarness.sol
-            contract: ListaBNBProviderHarness
-          - target: slisbnb-provider
-            tool: medusa
-            harness: ListaSlisBNBProviderHarness.sol
-            contract: ListaSlisBNBProviderHarness
-          - target: slisbnb-provider
-            tool: echidna
-            harness: ListaSlisBNBProviderHarness.sol
-            contract: ListaSlisBNBProviderHarness
+      matrix: ${{ fromJson(needs.lista-decide.outputs.fuzz_matrix) }}
     env:
       TARGET: ${{ matrix.target }}
       TOOL: ${{ matrix.tool }}
@@ -1779,39 +1748,13 @@ jobs:
           timeout 600s npm install --no-audit --no-fund --legacy-peer-deps --ignore-scripts > /tmp/npm-submodule.log 2>&1
           echo "npm_exit=$?" >> /tmp/npm-submodule.log
           exit 0
-      - name: Install Foundry
+      - name: Setup tools
         if: steps.gate.outputs.run == 'yes'
-        uses: foundry-rs/foundry-toolchain@v1
+        uses: ./harness/.github/actions/setup-tools
         with:
-          version: v1.8.3
-      - name: Install Medusa
-        if: steps.gate.outputs.run == 'yes' && matrix.tool == 'medusa'
-        run: |
-          set -e
-          mkdir -p "$HOME/.local/bin"
-          curl -sSL "https://github.com/crytic/medusa/releases/download/v1.5.1/medusa-linux-x64.tar.gz" -o /tmp/medusa.tar.gz
-          tar -xzf /tmp/medusa.tar.gz -C /tmp
-          MEDUSA_BIN="$(find /tmp -type f -name medusa | head -n 1)"
-          chmod +x "$MEDUSA_BIN" && mv "$MEDUSA_BIN" "$HOME/.local/bin/medusa"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          python3 -m venv "$HOME/medusa-venv"
-          "$HOME/medusa-venv/bin/pip" install --quiet --upgrade pip
-          "$HOME/medusa-venv/bin/pip" install --quiet "crytic-compile==0.4.2"
-          echo "$HOME/medusa-venv/bin" >> "$GITHUB_PATH"
-      - name: Install Echidna
-        if: steps.gate.outputs.run == 'yes' && matrix.tool == 'echidna'
-        run: |
-          set -e
-          mkdir -p "$HOME/.local/bin"
-          curl -sSL "https://github.com/crytic/echidna/releases/download/v2.2.7/echidna-2.2.7-x86_64-linux.tar.gz" -o /tmp/echidna.tar.gz
-          tar -xzf /tmp/echidna.tar.gz -C /tmp
-          ECHIDNA_BIN="$(find /tmp -type f -name echidna | head -n 1)"
-          chmod +x "$ECHIDNA_BIN" && mv "$ECHIDNA_BIN" "$HOME/.local/bin/echidna"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          python3 -m venv "$HOME/echidna-venv"
-          "$HOME/echidna-venv/bin/pip" install --quiet --upgrade pip
-          "$HOME/echidna-venv/bin/pip" install --quiet "crytic-compile==0.4.2"
-          echo "$HOME/echidna-venv/bin" >> "$GITHUB_PATH"
+          foundry: 'true'
+          medusa: ${{ matrix.tool == 'medusa' }}
+          echidna: ${{ matrix.tool == 'echidna' }}
       - name: Overlay harness
         if: steps.gate.outputs.run == 'yes'
         run: |
@@ -1924,8 +1867,8 @@ jobs:
     name: Lista full - halmos-math halmos
     runs-on: ubuntu-22.04
     timeout-minutes: 90
-    needs: lista-halmos-smoke
-    if: ${{ always() && github.event.inputs.mode == 'lista-full' && contains(format(',{0},', github.event.inputs.targets), ',halmos-math,') && contains(format(',{0},', github.event.inputs.tools), ',halmos,') }}
+    needs: [lista-halmos-smoke, lista-decide]
+    if: ${{ always() && github.event.inputs.mode == 'lista-full' && needs.lista-decide.outputs.halmos_run == 'yes' }}
     env:
       TARGET: halmos-math
       TOOL: halmos
@@ -2016,32 +1959,21 @@ jobs:
           timeout 600s npm install --no-audit --no-fund --legacy-peer-deps --ignore-scripts > /tmp/npm-submodule.log 2>&1
           echo "npm_exit=$?" >> /tmp/npm-submodule.log
           exit 0
-      - name: Install Foundry
+      - name: Setup tools
         if: steps.gate.outputs.run == 'yes'
-        uses: foundry-rs/foundry-toolchain@v1
+        uses: ./harness/.github/actions/setup-tools
         with:
-          version: v1.8.3
+          foundry: 'true'
       - name: Setup Python
         if: steps.gate.outputs.run == 'yes'
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install Halmos
+      - name: Setup tools
         if: steps.gate.outputs.run == 'yes'
-        run: |
-          set +e
-          python -m venv "$HOME/.halmos-venv"
-          "$HOME/.halmos-venv/bin/pip" install --upgrade pip > /tmp/pip-halmos.log 2>&1
-          "$HOME/.halmos-venv/bin/pip" install "halmos==0.3.3" >> /tmp/pip-halmos.log 2>&1
-          st=$?
-          if [ $st -ne 0 ]; then
-            echo "halmos_install=fail"
-            tail -n 15 /tmp/pip-halmos.log
-            exit 1
-          fi
-          grep -E 'Successfully installed' /tmp/pip-halmos.log | tail -n 1 || true
-          "$HOME/.halmos-venv/bin/halmos" --version || true
-          echo "$HOME/.halmos-venv/bin" >> "$GITHUB_PATH"
+        uses: ./harness/.github/actions/setup-tools
+        with:
+          halmos: 'true'
       - name: Overlay harness
         if: steps.gate.outputs.run == 'yes'
         run: |
@@ -2169,7 +2101,7 @@ jobs:
             for tool in $(echo "$rest" | tr ':' ' '); do
               for stage in smoke full; do
                 R="$RUN_DIR/${stage}-${t}-${tool}/RESULT.md"
-                J=missing; TE=0; PA=0; FA=0; CA=0; CF=no; DU=0
+                J="not_run reason=no_result"; TE=0; PA=0; FA=0; CA=0; CF=no; DU=0
                 if [ -f "$R" ]; then
                   L="$(tail -n 1 "$R")"
                   J="$(val "$L" JOB_VALID)"
