@@ -1,0 +1,89 @@
+name: Setup fuzz tools
+description: Install proven Foundry/Medusa/Echidna/Halmos toolchain
+inputs:
+  foundry:
+    description: Install Foundry
+    default: 'false'
+  medusa:
+    description: Install Medusa + crytic-compile
+    default: 'false'
+  echidna:
+    description: Install Echidna + crytic-compile
+    default: 'false'
+  halmos:
+    description: Install Halmos
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - name: Install Foundry
+      if: inputs.foundry == 'true'
+      uses: foundry-rs/foundry-toolchain@v1
+      with:
+        version: v1.8.3
+
+    - name: Install Medusa
+      if: inputs.medusa == 'true'
+      shell: bash
+      run: |
+        set -e
+        mkdir -p "$HOME/.local/bin"
+        curl -L "https://github.com/crytic/medusa/releases/download/v1.5.1/medusa-linux-x64.tar.gz" -o /tmp/medusa.tar.gz
+        tar -xzf /tmp/medusa.tar.gz -C /tmp
+        MEDUSA_BIN="$(find /tmp -type f -name medusa | head -n 1)"
+        chmod +x "$MEDUSA_BIN" && mv "$MEDUSA_BIN" "$HOME/.local/bin/medusa"
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+    - name: Install crytic-compile (medusa/echidna)
+      if: inputs.medusa == 'true' || inputs.echidna == 'true'
+      shell: bash
+      run: |
+        set -e
+        python3 -m venv "$HOME/.medusa-venv"
+        "$HOME/.medusa-venv/bin/pip" install --upgrade pip >/dev/null 2>&1
+        "$HOME/.medusa-venv/bin/pip" install "crytic-compile==0.4.2" "slither-analyzer" "solc-select" >/dev/null 2>&1
+        ln -sfn "$HOME/.medusa-venv" "$HOME/medusa-venv"
+        ln -sfn "$HOME/.medusa-venv" "$HOME/echidna-venv"
+        echo "$HOME/.medusa-venv/bin" >> "$GITHUB_PATH"
+        echo "$HOME/medusa-venv/bin" >> "$GITHUB_PATH"
+        echo "$HOME/echidna-venv/bin" >> "$GITHUB_PATH"
+
+    - name: Install Echidna
+      if: inputs.echidna == 'true'
+      shell: bash
+      run: |
+        set -e
+        mkdir -p "$HOME/.local/bin"
+        curl -L "https://github.com/crytic/echidna/releases/download/v2.2.7/echidna-2.2.7-x86_64-linux.tar.gz" -o /tmp/echidna.tar.gz
+        tar -xzf /tmp/echidna.tar.gz -C /tmp
+        ECHIDNA_BIN="$(find /tmp -type f -name echidna | head -n 1)"
+        chmod +x "$ECHIDNA_BIN" && mv "$ECHIDNA_BIN" "$HOME/.local/bin/echidna"
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+    - name: Install Halmos
+      if: inputs.halmos == 'true'
+      shell: bash
+      run: |
+        set +e
+        python -m venv "$HOME/.halmos-venv"
+        "$HOME/.halmos-venv/bin/pip" install --upgrade pip > /tmp/pip-halmos.log 2>&1
+        "$HOME/.halmos-venv/bin/pip" install "halmos==0.3.3" >> /tmp/pip-halmos.log 2>&1
+        st=$?
+        if [ $st -ne 0 ]; then
+          echo "setup_failed tool=halmos"
+          tail -n 15 /tmp/pip-halmos.log
+          exit 1
+        fi
+        grep -E 'Successfully installed' /tmp/pip-halmos.log | tail -n 1 || true
+        echo "$HOME/.halmos-venv/bin" >> "$GITHUB_PATH"
+
+    - name: Tool check
+      shell: bash
+      run: |
+        set +e
+        export PATH="$HOME/.local/bin:$HOME/.medusa-venv/bin:$HOME/.halmos-venv/bin:$PATH"
+        fail() { echo "setup_failed tool=$1"; exit 1; }
+        if [ "${{ inputs.foundry }}" = "true" ]; then forge --version | head -n 1 || fail foundry; fi
+        if [ "${{ inputs.medusa }}" = "true" ]; then medusa --version 2>&1 | head -n 1 || fail medusa; fi
+        if [ "${{ inputs.echidna }}" = "true" ]; then echidna --version 2>&1 | head -n 1 || fail echidna; fi
+        if [ "${{ inputs.halmos }}" = "true" ]; then halmos --version 2>&1 | head -n 1 || fail halmos; fi
